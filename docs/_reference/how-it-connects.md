@@ -135,6 +135,14 @@ in those three sizes by earlier versions is still read. Fastsonic then
 scales each cover on this computer to the pixels it covers before drawing
 it.
 
+A cover whose colour could not be read, because its thumbnail did not
+download, did not decode or the read did not finish, is read again after five
+seconds, then ten, three reads in all, and once more when the system says the
+network is back (macOS and Windows report this; Linux does not). Each read
+goes through the same request and artwork cache; cached bytes
+that do not decode are deleted from the cache first, so the next read
+downloads them again. A cover with no colour to give is read once.
+
 While a cover at a new size is on its way, after a panel is resized or the
 window moves to another display, the nearest size of the same cover already
 drawn stands in. While a page header's cover is on its way, the card cover
