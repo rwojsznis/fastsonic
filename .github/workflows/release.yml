@@ -96,7 +96,9 @@ jobs:
           # v2: caches from before the projectm-sys fork replay its stale
           # build output instead of compiling the fork.
           prefix-key: v2
-          key: ${{ matrix.target }}
+          # projectm-sys's cached CMake build remembers the MSVC compiler's
+          # full path; VCToolsVersion keys a Windows cache on that version.
+          key: ${{ matrix.target }}${{ env.VCToolsVersion && format('-msvc-{0}', env.VCToolsVersion) || '' }}
 
       - run: cargo build --release --target ${{ matrix.target }}
 
