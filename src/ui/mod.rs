@@ -494,7 +494,8 @@ mod header_wash_tests {
 }
 
 /// Makes `rect` drag the borderless window. Register it before child widgets so
-/// they keep their clicks.
+/// they keep their clicks. Only the pointer can use it: it is no stop for the
+/// Tab key.
 pub fn titlebar_drag(ui: &mut egui::Ui, rect: egui::Rect) {
     let fullscreen = ui
         .ctx()
@@ -506,11 +507,7 @@ pub fn titlebar_drag(ui: &mut egui::Ui, rect: egui::Rect) {
     ) {
         return;
     }
-    let response = ui.interact(
-        rect,
-        ui.id().with("titlebar-drag"),
-        egui::Sense::click_and_drag(),
-    );
+    let response = titlebar_area(ui, rect);
     if crate::window::custom_titlebar() && response.double_clicked() {
         let maximized = ui
             .ctx()
@@ -527,6 +524,16 @@ pub fn titlebar_drag(ui: &mut egui::Ui, rect: egui::Rect) {
     {
         ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
     }
+}
+
+/// The area [`titlebar_drag`] senses: clicks and drags, but not focus, as a
+/// native title bar is no Tab stop and no nameless node for a screen reader.
+fn titlebar_area(ui: &mut egui::Ui, rect: egui::Rect) -> egui::Response {
+    ui.interact(
+        rect,
+        ui.id().with("titlebar-drag"),
+        egui::Sense::CLICK | egui::Sense::DRAG,
+    )
 }
 
 /// Whether the interface stands in for a title bar to drag the window by:
@@ -958,6 +965,32 @@ mod window_chrome_tests {
         assert!(!titlebar_drags(false, true, true));
         assert!(!titlebar_drags(true, false, true));
         assert!(!titlebar_drags(false, false, false));
+    }
+
+    /// A title bar is no stop for the Tab key: the top bar's own controls
+    /// take it.
+    #[test]
+    fn the_title_bar_drag_area_takes_no_keyboard_focus() {
+        let ctx = egui::Context::default();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 40.0));
+        let tab = egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut id = None;
+        for events in [vec![], vec![tab], vec![]] {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| id = Some(titlebar_area(ui, rect).id));
+            output.textures_delta.clear();
+        }
+        assert!(id.is_some());
+        assert_ne!(ctx.memory(|memory| memory.focused()), id);
     }
 
     #[test]
