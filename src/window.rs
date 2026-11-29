@@ -674,6 +674,38 @@ const fn vsync_for(free_unix: bool, wayland: bool) -> bool {
     !(free_unix && wayland)
 }
 
+/// Whether eframe's buffer swap is the vsync wait. On Windows it is not:
+/// with NVIDIA's default OpenGL present method, a vsync swap sometimes put a
+/// frame on screen before anything was drawn on it, a black flash most
+/// often seen on the first repaint after a short idle. There the swap does
+/// not wait, and [`wait_for_compositor`] paces frames to the display
+/// instead, as eframe itself does in egui#8900.
+pub fn vsync_swap() -> bool {
+    vsync_swap_for(vsync(), cfg!(windows))
+}
+
+const fn vsync_swap_for(vsync: bool, windows: bool) -> bool {
+    vsync && !windows
+}
+
+/// On Windows with vsync, waits for the desktop compositor's next frame,
+/// which paces frames at the display's rate in place of a vsync swap (see
+/// [`vsync_swap`]). Call it once per frame the window draws, before the
+/// drawing: the previous frame's swap went first, so this paces the same
+/// as a wait after it. A skin's own windows draw in the same pass, so one
+/// wait paces them all. Elsewhere it does nothing.
+pub fn wait_for_compositor() {
+    #[cfg(windows)]
+    if vsync() {
+        // Safety: DwmFlush takes no arguments. It fails harmlessly and at
+        // once when composition is off, which it never is on Windows 8 and
+        // later.
+        unsafe {
+            windows_sys::Win32::Graphics::Dwm::DwmFlush();
+        }
+    }
+}
+
 /// How long to ask egui to wait for the next frame of an animation that
 /// moves once per `frame`. egui takes one predicted frame off every delayed
 /// repaint, expecting vsync to supply it; without vsync that leaves nothing
@@ -1118,6 +1150,16 @@ mod tests {
         assert!(vsync_for(false, true), "a stray WAYLAND_DISPLAY off Linux");
         assert!(vsync_for(true, false), "X11");
         assert!(!vsync_for(true, true), "Wayland");
+    }
+
+    /// Windows waits for the compositor instead of swapping with vsync, so
+    /// NVIDIA shows no black frames; elsewhere the swap is the wait.
+    #[test]
+    fn only_windows_paces_frames_off_the_swap() {
+        assert!(vsync_swap_for(true, false), "macOS and X11");
+        assert!(!vsync_swap_for(true, true), "Windows waits on DWM");
+        assert!(!vsync_swap_for(false, false), "Wayland");
+        assert!(!vsync_swap_for(false, true));
     }
 
     #[test]

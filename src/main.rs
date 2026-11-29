@@ -1109,10 +1109,11 @@ fn native_options(
         viewport,
         persist_window,
         persistence_path,
-        // See `window::vsync` for where waiting for the display is safe.
+        // See `window::vsync` for where waiting for the display is safe,
+        // and `window::vsync_swap` for Windows, which waits in `ui` instead.
         // Repaints are event-driven, so nothing spins.
         glow_options: eframe::egui_glow::GlowConfiguration {
-            vsync: fastsonic::window::vsync(),
+            vsync: fastsonic::window::vsync_swap(),
             ..Default::default()
         },
         ..Default::default()
@@ -1422,6 +1423,8 @@ impl eframe::App for Shell {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // Waiting for the display is not a stall, so it goes before the watch.
+        fastsonic::window::wait_for_compositor();
         let mut stalls = std::mem::take(&mut self.stalls);
         stalls.ui(|| self.draw(ui));
         self.stalls = stalls;
@@ -1840,10 +1843,9 @@ mod native_window_tests {
 
     #[test]
     fn both_windows_follow_the_vsync_decision() {
-        assert_eq!(
-            native_options(false, None, None).glow_options.vsync,
-            fastsonic::window::vsync()
-        );
+        let swap = fastsonic::window::vsync() && !cfg!(windows);
+        assert_eq!(fastsonic::window::vsync_swap(), swap);
+        assert_eq!(native_options(false, None, None).glow_options.vsync, swap);
         let mini = MiniWindow {
             size: egui::vec2(550.0, 232.0),
             position: None,
@@ -1853,7 +1855,7 @@ mod native_window_tests {
         };
         assert_eq!(
             native_options(false, Some(mini), None).glow_options.vsync,
-            fastsonic::window::vsync()
+            swap
         );
     }
 
