@@ -2635,6 +2635,12 @@ impl App {
                 Some(name) => self.winamp.load(name, &self.dirs.skins_dir(), ctx),
             }
         }
+        // The skin on screen was rewritten on disk: read it again.
+        if self.winamp.worn_rewritten(self.settings.winamp_window, ctx)
+            && let Some(name) = self.winamp.worn.clone()
+        {
+            self.winamp.load(name, &self.dirs.skins_dir(), ctx);
+        }
         if let Some(loaded) = self.winamp.poll() {
             self.skin_loaded(loaded, ctx);
         }
@@ -3036,6 +3042,13 @@ impl App {
         {
             runtime.shut_down();
             self.save_skin_preferences(&mut runtime);
+            // The same skin read again: its new views start from what the
+            // old ones stored, up to their onclose handlers, not from the
+            // file as it was read before they closed.
+            if self.winamp.worn.as_deref() == Some(runtime.name.as_str()) {
+                self.winamp
+                    .set_skin_preferences(runtime.shared.prefs.clone());
+            }
         }
         let Some(wmp) = wearing else {
             return;
@@ -3212,6 +3225,7 @@ impl App {
                 self.winamp.set_skin_preferences(loaded.preferences);
                 self.winamp
                     .wear(Some(loaded.name.clone()), std::sync::Arc::new(skin));
+                self.winamp.watch_worn(loaded.file);
                 if loaded.installed {
                     self.toast(format!("Added {} skin", crate::winamp::label(&loaded.name)));
                     self.winamp.list_choices(&self.dirs.skins_dir(), ctx);
@@ -3221,7 +3235,10 @@ impl App {
             }
             Err(error) => {
                 self.toast_error(format!("{}: {error}", crate::winamp::label(&loaded.name)));
-                if !loaded.installed {
+                // Only if the setting still names this skin: one chosen
+                // while it was being read again stays chosen.
+                if !loaded.installed && self.settings.skin.as_deref() == Some(loaded.name.as_str())
+                {
                     self.settings.skin = self.winamp.worn.clone();
                     self.settings_dirty = true;
                 }
@@ -14739,6 +14756,7 @@ mod tests {
                 result: Ok(some_skin("A")),
                 installed: false,
                 preferences: std::collections::HashMap::new(),
+                file: None,
             },
             &egui::Context::default(),
         );
@@ -14790,6 +14808,7 @@ mod tests {
                 result: Ok(some_skin("Dropped")),
                 installed: true,
                 preferences: std::collections::HashMap::new(),
+                file: None,
             },
             &egui::Context::default(),
         );
@@ -14808,6 +14827,7 @@ mod tests {
                 result: Err(crate::skin::SkinError::Empty),
                 installed: false,
                 preferences: std::collections::HashMap::new(),
+                file: None,
             },
             &egui::Context::default(),
         );
@@ -14818,6 +14838,70 @@ mod tests {
                 .iter()
                 .any(|toast| toast.message.starts_with("Gone: "))
         );
+    }
+
+    /// The worn skin read again failed, after another was chosen while it
+    /// was being read: the new choice stays.
+    #[test]
+    fn a_failed_reread_does_not_undo_a_newer_choice() {
+        let mut app = headless_app();
+        app.settings.winamp_window = true;
+        app.winamp
+            .wear(Some("A.wsz".into()), std::sync::Arc::new(some_skin("A")));
+        app.settings.skin = Some("B.wsz".into());
+        app.skin_loaded(
+            crate::winamp::Loaded {
+                name: "A.wsz".into(),
+                result: Err(crate::skin::SkinError::Empty),
+                installed: false,
+                preferences: std::collections::HashMap::new(),
+                file: None,
+            },
+            &egui::Context::default(),
+        );
+        assert_eq!(app.settings.skin.as_deref(), Some("B.wsz"));
+        assert_eq!(app.winamp.worn.as_deref(), Some("A.wsz"));
+    }
+
+    /// A tool rewrites the worn skin's file: the mini player reads it again
+    /// without being asked, and without a restart.
+    #[test]
+    fn the_worn_skin_is_read_again_when_its_file_is_rewritten() {
+        let ctx = egui::Context::default();
+        let mut app = headless_app();
+        let skins = app.dirs.skins_dir();
+        std::fs::create_dir_all(&skins).unwrap();
+        let archive = |extra: &[u8]| {
+            let image = image::RgbImage::from_pixel(275, 116, image::Rgb([9, 9, 9]));
+            let mut png = std::io::Cursor::new(Vec::new());
+            image.write_to(&mut png, image::ImageFormat::Png).unwrap();
+            crate::skin::zip::write(&[
+                ("main.bmp", png.get_ref(), false),
+                ("readme.txt", extra, false),
+            ])
+        };
+        let path = skins.join("Desktop.wsz");
+        std::fs::write(&path, archive(b"")).unwrap();
+        app.settings.winamp_window = true;
+        app.settings.skin = Some("Desktop.wsz".into());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let wait_for = |app: &mut App, done: &dyn Fn(&App) -> bool| {
+            while !done(app) {
+                assert!(std::time::Instant::now() < deadline, "timed out");
+                app.sync_skin(&ctx);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        wait_for(&mut app, &|app| {
+            app.winamp.worn.as_deref() == Some("Desktop.wsz") && !app.winamp.is_loading()
+        });
+        let first = app.winamp.skin.clone();
+        std::fs::write(&path, archive(b"in the desktop's new colours")).unwrap();
+        wait_for(&mut app, &|app| {
+            !std::sync::Arc::ptr_eq(&app.winamp.skin, &first) && !app.winamp.is_loading()
+        });
+        assert_eq!(app.winamp.worn.as_deref(), Some("Desktop.wsz"));
+        assert_eq!(app.settings.skin.as_deref(), Some("Desktop.wsz"));
     }
 
     /// Switching from Winamp back to the main window preserves the main

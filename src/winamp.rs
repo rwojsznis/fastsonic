@@ -6,9 +6,8 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::settings::Settings;
 use crate::skin::{Sheet, Skin, SkinError};
@@ -25,6 +24,12 @@ const MARQUEE_FITS: usize = 30;
 const MARQUEE_STEP: Duration = Duration::from_millis(220);
 /// What separates the end of a scrolling title from its start again.
 const MARQUEE_GAP: &str = "  ***  ";
+/// How often the worn skin's file is looked at while the mini player is
+/// open, to notice it being rewritten.
+const SKIN_POLL: Duration = Duration::from_secs(1);
+/// How long a rewritten skin file must stay unchanged before it is read
+/// again, so a file still being written is not read half done.
+const SKIN_SETTLE: Duration = Duration::from_millis(300);
 
 /// The text with the gap it scrolls through, for drawing it as pixels.
 pub fn marquee_strip(text: &str) -> String {
@@ -88,6 +93,144 @@ pub struct Loaded {
     pub installed: bool,
     /// What a Windows Media Player skin saved last time.
     pub preferences: HashMap<String, String>,
+    /// The skin's file as it was before it was read, to notice it being
+    /// rewritten. None for a shipped skin or one kept as a folder.
+    pub file: Option<SkinFile>,
+}
+
+/// When a file was last written and how long it is. None when there is no
+/// file there, or it is a folder.
+pub type FileStamp = Option<(SystemTime, u64)>;
+
+/// What `path` looks like on disk now. Waits for the disk: never call it on
+/// the interface thread.
+pub fn file_stamp(path: &Path) -> FileStamp {
+    let metadata = std::fs::metadata(path).ok().filter(|meta| meta.is_file())?;
+    Some((metadata.modified().ok()?, metadata.len()))
+}
+
+/// A skin's file and what it looked like when it was read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkinFile {
+    pub path: PathBuf,
+    pub stamp: FileStamp,
+}
+
+impl SkinFile {
+    /// The file at `path` as it is now, if there is one to watch. Waits for
+    /// the disk.
+    fn now(path: PathBuf) -> Option<Self> {
+        let stamp = file_stamp(&path);
+        stamp.is_some().then_some(Self { path, stamp })
+    }
+}
+
+/// Notices the worn skin's file being rewritten, for example by a tool that
+/// makes a skin in the desktop's colours. A thread of its own looks at the
+/// file now and again while the mini player is open, so the interface never
+/// waits for the disk; it ends once this is dropped.
+struct SkinWatch {
+    state: Arc<Mutex<WatchState>>,
+}
+
+#[derive(Default)]
+struct WatchState {
+    /// The worn skin's file as it was read, or as it was last seen rewritten.
+    file: Option<SkinFile>,
+    /// Whether the mini player is open, which is when a rewrite matters.
+    looking: bool,
+    /// The file changed and has been left alone since: read it again.
+    rewritten: bool,
+    /// The window to wake when it is.
+    wake: Option<egui::Context>,
+}
+
+impl SkinWatch {
+    fn start() -> Option<Self> {
+        let state = Arc::new(Mutex::new(WatchState::default()));
+        let weak = Arc::downgrade(&state);
+        std::thread::Builder::new()
+            .name("skin-watch".into())
+            .spawn(move || watch_skin_file(&weak))
+            .inspect_err(|error| log::warn!("could not start watching the skin: {error}"))
+            .ok()?;
+        Some(Self { state })
+    }
+
+    fn with<T>(&self, change: impl FnOnce(&mut WatchState) -> T) -> Option<T> {
+        self.state.lock().ok().map(|mut state| change(&mut state))
+    }
+}
+
+/// The watch's thread: looks at the worn skin's file every [`SKIN_POLL`],
+/// and more often while a change settles, until the watch is dropped.
+fn watch_skin_file(state: &Weak<Mutex<WatchState>>) {
+    let mut settle = Settle::default();
+    loop {
+        std::thread::sleep(if settle.pending.is_some() {
+            SKIN_SETTLE / 3
+        } else {
+            SKIN_POLL
+        });
+        let Some(shared) = state.upgrade() else {
+            return;
+        };
+        let file = shared.lock().ok().and_then(|state| {
+            (state.looking && !state.rewritten)
+                .then(|| state.file.clone())
+                .flatten()
+        });
+        let Some(file) = file else {
+            settle = Settle::default();
+            continue;
+        };
+        let stamp = file_stamp(&file.path);
+        if settle.observe(&file, stamp, Instant::now())
+            && let Ok(mut state) = shared.lock()
+            && state.file.as_ref() == Some(&file)
+        {
+            state.file = Some(SkinFile {
+                path: file.path,
+                stamp,
+            });
+            state.rewritten = true;
+            if let Some(ctx) = &state.wake {
+                ctx.request_repaint();
+            }
+        }
+    }
+}
+
+/// Tells a finished rewrite from one still being written.
+#[derive(Default)]
+struct Settle {
+    /// A file seen changed, what it looked like then, and since when.
+    pending: Option<(PathBuf, FileStamp, Instant)>,
+}
+
+impl Settle {
+    /// Whether `file`, looking like `stamp` at `at`, was rewritten and has
+    /// been left alone for [`SKIN_SETTLE`] since. A file that is gone was
+    /// not rewritten.
+    fn observe(&mut self, file: &SkinFile, stamp: FileStamp, at: Instant) -> bool {
+        if stamp.is_none() || stamp == file.stamp {
+            self.pending = None;
+            return false;
+        }
+        match &self.pending {
+            Some((path, seen, since)) if *path == file.path && *seen == stamp => {
+                let settled = at.duration_since(*since) >= SKIN_SETTLE;
+                if settled {
+                    self.pending = None;
+                }
+                settled
+            }
+            _ => {
+                self.pending = Some((file.path.clone(), stamp, at));
+                false
+            }
+        }
+    }
 }
 
 struct WmpTexture {
@@ -168,6 +311,8 @@ pub struct WinampState {
     pub playlist_text: crate::ui::winamp::PixelText,
     /// MilkDrop presets listed and downloaded from Settings.
     pub presets: crate::milkdrop::Presets,
+    /// Notices the worn skin's file being rewritten.
+    skin_watch: Option<SkinWatch>,
 }
 
 impl WinampState {
@@ -210,6 +355,7 @@ impl WinampState {
             milkdrop_resize: 0.0,
             playlist_text: crate::ui::winamp::PixelText::default(),
             presets: crate::milkdrop::Presets::new(),
+            skin_watch: None,
         }
     }
 
@@ -248,6 +394,40 @@ impl WinampState {
         self.textures.clear();
         self.wmp_textures.clear();
         self.wmp_texture_bytes = 0;
+        self.watch_worn(None);
+    }
+
+    /// Watches the worn skin's file, as it was read, for being rewritten.
+    pub fn watch_worn(&mut self, file: Option<SkinFile>) {
+        if file.is_some() && self.skin_watch.is_none() {
+            self.skin_watch = SkinWatch::start();
+        }
+        if let Some(watch) = &self.skin_watch {
+            watch.with(|state| {
+                state.file = file;
+                state.rewritten = false;
+            });
+        }
+    }
+
+    /// Whether the worn skin's file was rewritten and has been left alone
+    /// since, so it should be read again. The file is only looked at while
+    /// the mini player is `open`, and a rewrite while it was closed is
+    /// noticed once it opens. During a load the answer waits for the load.
+    pub fn worn_rewritten(&mut self, open: bool, ctx: &egui::Context) -> bool {
+        let loading = self.is_loading();
+        self.skin_watch
+            .as_ref()
+            .and_then(|watch| {
+                watch.with(|state| {
+                    state.looking = open;
+                    if state.wake.as_ref() != Some(ctx) {
+                        state.wake = Some(ctx.clone());
+                    }
+                    open && !loading && std::mem::take(&mut state.rewritten)
+                })
+            })
+            .unwrap_or(false)
     }
 
     /// The window is gone (or about to be), and with it the textures.
@@ -355,11 +535,23 @@ impl WinampState {
     pub fn load(&mut self, name: String, folder: &Path, ctx: &egui::Context) {
         let path = folder.join(&name);
         let preferences = skin_preferences_path(folder, &name);
-        self.spawn(ctx, move || Loaded {
-            result: Skin::shipped(&name).unwrap_or_else(|| Skin::load(&path)),
-            preferences: read_preferences(&preferences),
-            name,
-            installed: false,
+        self.spawn(ctx, move || {
+            let (result, file) = match Skin::shipped(&name) {
+                Some(result) => (result, None),
+                // Seen before it is read, so that a rewrite during the read
+                // is noticed afterwards.
+                None => {
+                    let file = SkinFile::now(path.clone());
+                    (Skin::load(&path), file)
+                }
+            };
+            Loaded {
+                result,
+                preferences: read_preferences(&preferences),
+                name,
+                installed: false,
+                file,
+            }
         });
     }
 
@@ -372,19 +564,21 @@ impl WinampState {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
         self.spawn(ctx, move || {
+            let destination = folder.join(&name);
             let result = Skin::load(&file).and_then(|skin| {
-                let destination = folder.join(&name);
                 if destination != file {
                     std::fs::create_dir_all(&folder)?;
                     std::fs::copy(&file, &destination)?;
                 }
                 Ok(skin)
             });
+            let file = result.is_ok().then(|| SkinFile::now(destination)).flatten();
             Loaded {
                 name,
                 result,
                 installed: true,
                 preferences: HashMap::new(),
+                file,
             }
         });
     }
@@ -767,5 +961,102 @@ mod tests {
         assert!(list_skins(Path::new("/nonexistent/skins")).is_empty());
         assert!(is_skin_file(Path::new("/tmp/x.WSZ")));
         assert!(!is_skin_file(Path::new("/tmp/x.bmp")));
+    }
+
+    fn skin_file(stamp: FileStamp) -> SkinFile {
+        SkinFile {
+            path: PathBuf::from("skins/Skin.wsz"),
+            stamp,
+        }
+    }
+
+    fn stamp(seconds: u64, length: u64) -> FileStamp {
+        Some((
+            SystemTime::UNIX_EPOCH + Duration::from_secs(seconds),
+            length,
+        ))
+    }
+
+    #[test]
+    fn a_rewritten_skin_is_read_again_once_it_settles() {
+        let file = skin_file(stamp(1, 100));
+        let start = Instant::now();
+        let mut settle = Settle::default();
+        assert!(!settle.observe(&file, stamp(1, 100), start), "unchanged");
+        assert!(!settle.observe(&file, stamp(2, 50), start), "just seen");
+        assert!(
+            !settle.observe(&file, stamp(2, 50), start + SKIN_SETTLE / 2),
+            "not left alone long enough"
+        );
+        assert!(settle.observe(&file, stamp(2, 50), start + SKIN_SETTLE));
+    }
+
+    #[test]
+    fn a_skin_still_being_written_waits_for_its_last_write() {
+        let file = skin_file(stamp(1, 100));
+        let start = Instant::now();
+        let mut settle = Settle::default();
+        assert!(!settle.observe(&file, stamp(2, 50), start));
+        // It grew again: the wait starts over.
+        let later = start + SKIN_SETTLE;
+        assert!(!settle.observe(&file, stamp(2, 90), later));
+        assert!(!settle.observe(&file, stamp(2, 90), later + SKIN_SETTLE / 2));
+        assert!(settle.observe(&file, stamp(2, 90), later + SKIN_SETTLE));
+    }
+
+    #[test]
+    fn a_skin_file_that_is_gone_was_not_rewritten() {
+        let file = skin_file(stamp(1, 100));
+        let start = Instant::now();
+        let mut settle = Settle::default();
+        assert!(!settle.observe(&file, None, start));
+        assert!(!settle.observe(&file, None, start + SKIN_SETTLE * 10));
+    }
+
+    #[test]
+    fn a_stamp_tells_a_rewritten_file_and_skips_folders() {
+        let dir =
+            std::env::temp_dir().join(format!("fastsonic-skin-stamp-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Skin.wsz");
+        std::fs::write(&path, b"first").unwrap();
+        let first = file_stamp(&path);
+        std::fs::write(&path, b"second, longer").unwrap();
+        let second = file_stamp(&path);
+        let folder = file_stamp(&dir);
+        let missing = file_stamp(&dir.join("Missing.wsz"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(first.is_some());
+        assert_ne!(first, second);
+        assert_eq!(folder, None);
+        assert_eq!(missing, None);
+    }
+
+    /// The watch's own thread notices the worn skin's file rewritten, once
+    /// the mini player is open, and says so once per rewrite.
+    #[test]
+    fn the_worn_skin_file_is_noticed_rewritten_off_the_interface_thread() {
+        let dir =
+            std::env::temp_dir().join(format!("fastsonic-skin-watch-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Skin.wsz");
+        std::fs::write(&path, b"first").unwrap();
+        let ctx = egui::Context::default();
+        let mut state = WinampState::new(None, AudioTap::new(), crate::eq::shared());
+        state.watch_worn(SkinFile::now(path.clone()));
+        assert!(!state.worn_rewritten(true, &ctx));
+        std::fs::write(&path, b"second, longer").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut noticed = false;
+        while !noticed && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            noticed = state.worn_rewritten(true, &ctx);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(noticed, "the rewrite was never noticed");
+        assert!(
+            !state.worn_rewritten(true, &ctx),
+            "noticed once per rewrite"
+        );
     }
 }

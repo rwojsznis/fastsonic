@@ -25,6 +25,11 @@ that cannot be drawn shows its name instead. It can still be worn. A `.zip`
 file is listed under the kind of skin it holds. **Open folder** opens the one
 folder both kinds are kept in.
 
+When the file of the skin you are wearing is rewritten while the mini player is
+open, the mini player reads it again once the file has been left alone for a
+moment, so a skin made from your desktop's colours follows them without a
+restart. A skin kept as an unpacked folder is not watched.
+
 Unpacked skins can keep their files inside nested folders, up to eight levels
 below the skin's own folder, as Windows' Extract All leaves them. File names
 are matched without regard to case. If a name appears more than once, the copy
