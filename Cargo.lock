@@ -1554,6 +1554,7 @@ dependencies = [
  "flate2",
  "glutin",
  "glutin-winit",
+ "harfrust",
  "image",
  "jiff",
  "ksni",

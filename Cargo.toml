@@ -43,6 +43,12 @@ resvg = { version = "0.45", default-features = false }
 # question.
 skrifa = "0.44"
 memmap2 = "0.9"
+# Shaping for the Winamp playlist's pixel text (src/ui/winamp/pixel_text.rs):
+# joining Arabic letters and forming their ligatures before a line is
+# rasterized. It is the shaper epaint draws with, at the requirement
+# epaint names so the build keeps one copy; already compiled for epaint,
+# so it adds no code to the build.
+harfrust = "0.12.0"
 # bmp is for Winamp skins, whose bitmaps are BMP files; gif is for Windows
 # Media Player skins, which are often drawn as GIFs. webp is for cover
 # art: getCoverArt hands over the library's own file when it does not

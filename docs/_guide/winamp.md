@@ -188,7 +188,9 @@ the last session, shown before anything plays, is not the engine's yet, so
 neither entry changes it. Notices from the main window scroll through the mini
 player's text display.
 The skin's capital-letter font folds accented Latin letters, including Turkish
-letters, to its available shapes. Other scripts use a fallback font.
+letters, to its available shapes. Other scripts use a fallback font; Arabic
+letters join, and a title that reads right to left is drawn in that order and
+hugs the right edge of its row.
 
 ## Equalizer
 
