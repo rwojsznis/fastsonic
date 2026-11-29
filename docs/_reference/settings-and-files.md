@@ -128,7 +128,9 @@ them, rather than starting full screen without the lyrics. A window that
 opens on no connected monitor, because its display was unplugged or comes
 up late, is moved to the middle of the primary one on its first frames;
 Wayland does not tell the app where its windows are, so nothing moves
-there.
+there. On Windows, a main window the system leaves under its minimum, as it
+does when it moves a window off a monitor that went away, grows back to the
+minimum on its short edges, once for each size it is left at.
 
 In memory, Fastsonic keeps the 12 playlists, 16 albums and 10 artists you
 opened last, and the details of 800 songs, so a long session does not grow
