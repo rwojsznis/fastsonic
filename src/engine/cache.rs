@@ -45,7 +45,7 @@ use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use symphonia::core::io::MediaSource;
 
-use super::source::{HttpSource, Stats};
+use super::source::{Http, HttpSource, Stats};
 
 /// How much of a file one cached block holds. About a second and a half of
 /// FLAC, six of a 320 kbps MP3: big enough that a track streams in a
@@ -492,7 +492,7 @@ impl CachedSource {
     /// exactly as [`HttpSource::new`] would, because its length is the
     /// first thing symphonia asks for.
     pub(crate) fn new(
-        http: reqwest::blocking::Client,
+        http: Http,
         url: String,
         stats: Arc<Stats>,
         mut entry: Entry,
@@ -852,12 +852,10 @@ mod tests {
         Cache::with_block(temp.path(), budget, block).expect("a cache")
     }
 
-    fn http() -> reqwest::blocking::Client {
+    fn http() -> Http {
         // Through the crate's builder rather than reqwest's: it installs
         // the rustls provider that reqwest panics without.
-        crate::blocking_http_client_builder()
-            .build()
-            .expect("a client")
+        Http::new(crate::blocking_http_client_builder).expect("a client")
     }
 
     /// Reads a source the way symphonia does: the head, then the tail,

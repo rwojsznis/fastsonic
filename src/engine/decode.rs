@@ -29,7 +29,7 @@ use crate::resample::Resampler;
 
 use super::cache::{Cache, CachedSource};
 use super::output::CHANNELS;
-use super::source::{HttpSource, Stats};
+use super::source::{Http, HttpSource, Stats};
 
 /// How much of one packet a warm-up or a padding trim may take before the
 /// sums behind it are not to be believed. No encoder's warm-up is a second
@@ -110,18 +110,53 @@ pub(crate) struct Stream {
     pub(crate) cache: Option<Arc<Cache>>,
 }
 
+/// An error that is the connection failing under the stream rather than
+/// anything about the file: what [`stalled`] looks for. It reads as the
+/// error it carries.
+#[derive(Debug)]
+struct Stalled(anyhow::Error);
+
+impl std::fmt::Display for Stalled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for Stalled {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
+/// Whether a [`Decoder`] failed because the song's audio stopped arriving,
+/// which makes it worth opening again where it got to.
+pub(crate) fn stalled(error: &anyhow::Error) -> bool {
+    error.is::<Stalled>()
+}
+
+/// The error, marked as [`Stalled`] when the stream's connection failed
+/// under it.
+fn classify(error: anyhow::Error, stats: &Stats) -> anyhow::Error {
+    if stats.stalled() {
+        anyhow::Error::new(Stalled(error))
+    } else {
+        error
+    }
+}
+
 impl Decoder {
     /// Opens a stream and gets as far as a decoder for its audio track.
     ///
     /// With the cache on, a track played before opens without asking the
     /// server anything at all — which is three requests and three round
     /// trips saved before the first note.
-    pub(crate) fn open(
-        http: reqwest::blocking::Client,
-        stream: Stream,
-        out_rate: u32,
-    ) -> Result<Self> {
+    pub(crate) fn open(http: Http, stream: Stream, out_rate: u32) -> Result<Self> {
         let stats = Arc::new(Stats::default());
+        Self::open_with(http, stream, out_rate, Arc::clone(&stats))
+            .map_err(|error| classify(error, &stats))
+    }
+
+    fn open_with(http: Http, stream: Stream, out_rate: u32, stats: Arc<Stats>) -> Result<Self> {
         let source: Box<dyn symphonia::core::io::MediaSource> = match &stream.cache {
             Some(cache) => Box::new(
                 CachedSource::new(
@@ -212,11 +247,17 @@ impl Decoder {
                 Ok(None) => return Ok(None),
                 // Some readers still signal the end of a stream this way.
                 Err(SymphoniaError::IoError(error))
-                    if error.kind() == std::io::ErrorKind::UnexpectedEof =>
+                    if error.kind() == std::io::ErrorKind::UnexpectedEof
+                        && !self.stats.stalled() =>
                 {
                     return Ok(None);
                 }
-                Err(error) => return Err(anyhow!("the audio stream stopped: {error}")),
+                Err(error) => {
+                    return Err(classify(
+                        anyhow!("the audio stream stopped: {error}"),
+                        &self.stats,
+                    ));
+                }
             };
             if packet.track_id != self.track_id {
                 continue;
@@ -356,7 +397,9 @@ impl Decoder {
                     track_id: Some(self.track_id),
                 },
             )
-            .map_err(|error| anyhow!("this track cannot be seeked: {error}"))?;
+            .map_err(|error| {
+                classify(anyhow!("this track cannot be seeked: {error}"), &self.stats)
+            })?;
         self.decoder.reset();
         // The resampler carries the tail of the audio before the jump, and
         // playing that after it would be a click.
@@ -720,5 +763,114 @@ mod tests {
         let mut out = vec![9.0; 16];
         to_stereo(&[0.1, 0.2], 2, &mut out);
         assert_eq!(out, vec![0.1, 0.2]);
+    }
+}
+
+#[cfg(test)]
+mod stall_tests {
+    use super::*;
+
+    use crate::engine::source::tests::{Server, Silence, http};
+
+    const RATE: u32 = 44_100;
+
+    /// Stereo 16-bit PCM in a WAV, `frames` long.
+    fn wav(frames: usize) -> Vec<u8> {
+        let data = (frames * 4) as u32;
+        let mut file = Vec::with_capacity(44 + data as usize);
+        file.extend_from_slice(b"RIFF");
+        file.extend_from_slice(&(36 + data).to_le_bytes());
+        file.extend_from_slice(b"WAVEfmt ");
+        file.extend_from_slice(&16_u32.to_le_bytes());
+        file.extend_from_slice(&1_u16.to_le_bytes());
+        file.extend_from_slice(&2_u16.to_le_bytes());
+        file.extend_from_slice(&RATE.to_le_bytes());
+        file.extend_from_slice(&(RATE * 4).to_le_bytes());
+        file.extend_from_slice(&4_u16.to_le_bytes());
+        file.extend_from_slice(&16_u16.to_le_bytes());
+        file.extend_from_slice(b"data");
+        file.extend_from_slice(&data.to_le_bytes());
+        for frame in 0..frames {
+            let sample = ((frame % 100) as i16 - 50) * 300;
+            file.extend_from_slice(&sample.to_le_bytes());
+            file.extend_from_slice(&sample.to_le_bytes());
+        }
+        file
+    }
+
+    fn stream(server: &Server, size: usize) -> Stream {
+        Stream {
+            url: server.url.clone(),
+            id: "1".into(),
+            size: Some(size as u64),
+            suffix: Some("wav".into()),
+            mime: None,
+            cache: None,
+        }
+    }
+
+    /// What the engine sees of a dead route under a playing song: an error
+    /// it can tell from a broken file, and a song that opens again where
+    /// its sound got to and plays to its end, nothing skipped.
+    #[test]
+    fn a_song_whose_audio_stops_arriving_opens_again_where_it_got_to() {
+        let frames = 2 * RATE as usize;
+        let file = wav(frames);
+        // The third request: symphonia reads the head, then the tail for
+        // metadata, and then plays from the start.
+        let server = Server::new(
+            file.clone(),
+            Silence::At {
+                request: 2,
+                byte: file.len() / 2,
+            },
+        );
+        let http = http();
+
+        let mut decoder = Decoder::open(http.clone(), stream(&server, file.len()), RATE).unwrap();
+        let mut played = 0;
+        let error = loop {
+            match decoder.next() {
+                Ok(Some(chunk)) => played += chunk.len() / 2,
+                Ok(None) => panic!(
+                    "the song ended where its audio stopped {:?}",
+                    server.asked()
+                ),
+                Err(error) => break error,
+            }
+        };
+        assert!(stalled(&error), "{error:#}");
+        assert!(played > 0 && played < frames, "{played}");
+
+        let at = Duration::from_secs_f64(played as f64 / f64::from(RATE));
+        let mut decoder = Decoder::open(http, stream(&server, file.len()), RATE).unwrap();
+        let landed = decoder.seek(at).unwrap();
+        let mut rest = 0;
+        while let Some(chunk) = decoder.next().unwrap() {
+            rest += chunk.len() / 2;
+        }
+        let landed = (landed.as_secs_f64() * f64::from(RATE)).round() as usize;
+        assert!(landed <= played, "{landed} after {played}");
+        assert_eq!(landed + rest, frames);
+    }
+
+    /// A server that answers, however unhelpfully, is not a dead route:
+    /// that song fails as it always did.
+    #[test]
+    fn a_refusal_is_not_a_stall() {
+        use crate::api::subsonic::headers::tests::{Listener, reply};
+        let server = Listener::new("127.0.0.1", |_| reply("404 Not Found", "", "gone"));
+        let stream = Stream {
+            url: format!("{}/rest/stream.view?id=1", server.base),
+            id: "1".into(),
+            size: None,
+            suffix: None,
+            mime: None,
+            cache: None,
+        };
+        let error = Decoder::open(http(), stream, RATE)
+            .err()
+            .expect("nothing to play");
+        assert!(!stalled(&error), "{error:#}");
     }
 }

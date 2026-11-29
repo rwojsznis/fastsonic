@@ -66,10 +66,13 @@ pub use state::{
     RepeatMode,
 };
 
-/// How long a stream may take to answer before playback gives up on it.
-/// Only the wait for the first byte: a stream is read for as long as it
-/// plays, so there is no deadline on the body.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a stream may go without a byte, waiting for the server to
+/// answer or for more of the file, before its connection is taken for dead.
+/// Each wait gets its own: a stream is read for as long as it plays, and a
+/// slow network still delivers. A connection that died without closing,
+/// after a move to another network or a VPN coming up, delivers nothing at
+/// all, and the song is then opened again where its audio got to.
+const STALL: Duration = Duration::from_secs(7);
 
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
@@ -191,11 +194,12 @@ impl Engine {
                 // plays; ahead of ordinary work, a busy computer keeps it
                 // waiting less than the queue lasts.
                 crate::power::raise_feeder_priority();
-                let http = crate::blocking_http_client_builder()
-                    .connect_timeout(CONNECT_TIMEOUT)
-                    .redirect(crate::api::subsonic::headers::redirect_policy())
-                    .default_headers(headers)
-                    .build();
+                let http = source::Http::new(|| {
+                    crate::blocking_http_client_builder()
+                        .timeout(STALL)
+                        .redirect(crate::api::subsonic::headers::redirect_policy())
+                        .default_headers(headers.clone())
+                });
                 let http = match http {
                     Ok(http) => {
                         let _ = ready_tx.send(None);

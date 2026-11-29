@@ -32,9 +32,10 @@ use crate::api::subsonic::{Child, SubsonicClient, convert};
 
 use super::cache::Cache;
 use super::chain::{Chain, replay_gain};
-use super::decode::{Decoder, Stream};
+use super::decode::{self, Decoder, Stream};
 use super::output::{Heard, Maintained, Output, PREFERRED_RATE, TARGET_QUEUE, Token};
 use super::queue::{Additions, Entry, Queue, QueueSnapshot, Rewound, local_track};
+use super::source::Http;
 use super::state::{
     EngineEvent, LoadSpec, LocalState, LocalTrack, Notify, Playback, PlayerCommand, RepeatMode,
 };
@@ -70,6 +71,75 @@ const PREFETCH_LEAD: Duration = Duration::from_secs(15);
 /// How long to leave a track that would not open ahead of time alone. It
 /// will be tried again at the join, where the interface can say so.
 const PREFETCH_RETRY: Duration = Duration::from_secs(10);
+/// How long a song whose audio stopped arriving waits before it is opened
+/// again, for each try in [`UNPROVEN_WINDOW`] after which no sound came
+/// back. The first try is at once: the stall itself was the wait. A network
+/// still coming up gets a moment, and one that is gone is given up soon.
+const RECOVERY_GAP: Duration = Duration::from_secs(2);
+/// Tries after which no sound came back that end the recovery, and the
+/// span they are counted over.
+const UNPROVEN_TRIES: usize = 3;
+const UNPROVEN_WINDOW: Duration = Duration::from_secs(10 * 60);
+/// Tries in all that end the recovery, whether they worked or not, and the
+/// span they are counted over: a connection that keeps dying is a fault to
+/// show, not something to paper over for ever.
+const RECOVERY_TRIES: usize = 6;
+const RECOVERY_WINDOW: Duration = Duration::from_secs(30 * 60);
+
+/// A song whose audio stopped arriving, held where it got to until it is
+/// opened again.
+#[derive(Clone, Copy, Debug)]
+struct Hold {
+    position_ms: u32,
+    /// Whether it plays once it is open. Pause during the hold keeps it
+    /// paused, and it is not opened again until Play.
+    play: bool,
+    /// When to open it again.
+    at: Instant,
+}
+
+/// The songs opened again after their audio stopped arriving, over the last
+/// [`RECOVERY_WINDOW`], and whether sound came back after each.
+#[derive(Debug, Default)]
+struct Recoveries {
+    tries: VecDeque<(Instant, bool)>,
+}
+
+impl Recoveries {
+    /// How long to wait before the next try, or `None` when there have
+    /// been too many and the stall is an error.
+    fn next(&mut self, now: Instant) -> Option<Duration> {
+        while self
+            .tries
+            .front()
+            .is_some_and(|(at, _)| now.duration_since(*at) >= RECOVERY_WINDOW)
+        {
+            self.tries.pop_front();
+        }
+        let unproven = self
+            .tries
+            .iter()
+            .filter(|(at, worked)| !worked && now.duration_since(*at) < UNPROVEN_WINDOW)
+            .count();
+        if self.tries.len() >= RECOVERY_TRIES || unproven >= UNPROVEN_TRIES {
+            return None;
+        }
+        Some(RECOVERY_GAP * unproven as u32)
+    }
+
+    fn tried(&mut self, now: Instant) {
+        self.tries.push_back((now, false));
+    }
+
+    /// Sound played after the last try: that one worked. Only that counts,
+    /// because a server that answers and then sends nothing again would
+    /// otherwise be retried for ever.
+    fn worked(&mut self) {
+        if let Some((_, worked)) = self.tries.back_mut() {
+            *worked = true;
+        }
+    }
+}
 
 /// A track that is open: the decoder, and where its sound is in the sink.
 struct Open {
@@ -145,7 +215,7 @@ pub(super) struct Shared {
 pub(super) struct Worker {
     client: Arc<SubsonicClient>,
     runtime: tokio::runtime::Handle,
-    http: reqwest::blocking::Client,
+    http: Http,
     commands: Receiver<Message>,
     /// The other end of `commands`, for the answers to the descriptions
     /// asked for in the background: this thread must not wait on the
@@ -183,6 +253,9 @@ pub(super) struct Worker {
     /// asked again every tick.
     described_failed: Option<Instant>,
     reported: Instant,
+    /// The song whose audio stopped arriving, waiting to be opened again.
+    hold: Option<Hold>,
+    recoveries: Recoveries,
 }
 
 /// Whether the loop keeps going.
@@ -196,6 +269,8 @@ enum Step {
     /// A chunk this long went to the device.
     Fed(Duration),
     End,
+    /// The track's audio stopped arriving.
+    Stalled(anyhow::Error),
     Failed(String),
 }
 
@@ -204,7 +279,7 @@ impl Worker {
         config: &EngineConfig,
         client: Arc<SubsonicClient>,
         runtime: tokio::runtime::Handle,
-        http: reqwest::blocking::Client,
+        http: Http,
         commands: Receiver<Message>,
         replies: Sender<Message>,
         shared: Shared,
@@ -266,6 +341,8 @@ impl Worker {
             describing: false,
             described_failed: None,
             reported: Instant::now(),
+            hold: None,
+            recoveries: Recoveries::default(),
         }
     }
 
@@ -276,6 +353,7 @@ impl Worker {
             }
             self.follow();
             self.maintain();
+            self.pick_up();
             // The equalizer's filters and the limiter are designed for the
             // device's rate, and the device is allowed to change under
             // them: the system default can move to a 48 kHz output while a
@@ -522,6 +600,7 @@ impl Worker {
                     }
                 }
                 Ok(None) => Step::End,
+                Err(error) if decode::stalled(&error) => Step::Stalled(error),
                 Err(error) => Step::Failed(error.to_string()),
             }
         };
@@ -530,6 +609,11 @@ impl Worker {
                 if let Some(open) = self.open.back_mut() {
                     open.fed += played;
                 }
+                self.recoveries.worked();
+                true
+            }
+            Step::Stalled(error) => {
+                self.stalled(error);
                 true
             }
             Step::End => {
@@ -543,6 +627,72 @@ impl Worker {
                 true
             }
         }
+    }
+
+    /// The audio of the track being decoded stopped arriving: its
+    /// connection died without closing, or broke. The song is held where
+    /// its sound got to, and opened again from there on a new connection —
+    /// nothing is skipped, and the next song is not started in its place.
+    fn stalled(&mut self, error: anyhow::Error) {
+        // The read gave up after seconds of nothing, and the sound in the
+        // sink has played out meanwhile: a join made before the stall may
+        // have been heard.
+        self.follow();
+        if self.open.len() > 1 {
+            // Nothing of the track joined behind has been heard. The join
+            // is undone, and the ordinary one opens it again once the track
+            // in front has played out.
+            self.open.pop_back();
+            return;
+        }
+        let Some(open) = self.open.front() else {
+            return;
+        };
+        let position_ms = open.fed.as_millis().min(u128::from(u32::MAX)) as u32;
+        self.hold(&error, true, position_ms);
+    }
+
+    /// Holds the song the queue is on at `position_ms` until it is opened
+    /// again, shown as loading, or paused if it was. After too many tries
+    /// that brought no sound back, the stall is the error it is.
+    fn hold(&mut self, error: &anyhow::Error, play: bool, position_ms: u32) {
+        let now = Instant::now();
+        let Some(wait) = self.recoveries.next(now) else {
+            log::warn!("the audio stopped arriving too often to try again");
+            return self.fail(error.to_string());
+        };
+        log::warn!(
+            "{error:#}; opening the song again at {position_ms} ms in {} ms",
+            wait.as_millis()
+        );
+        self.open.clear();
+        self.restart(false);
+        self.hold = Some(Hold {
+            position_ms,
+            play,
+            at: now + wait,
+        });
+        self.state.playback = if play {
+            Playback::Loading
+        } else {
+            Playback::Paused
+        };
+        self.state.position_ms = position_ms;
+        self.state.position_at = None;
+        self.publish();
+    }
+
+    /// Opens a held song again, once its wait is over and it is to play.
+    fn pick_up(&mut self) {
+        let Some(hold) = self.hold else {
+            return;
+        };
+        let now = Instant::now();
+        if !hold.play || now < hold.at {
+            return;
+        }
+        self.recoveries.tried(now);
+        self.open_current(true, hold.position_ms, true);
     }
 
     /// What to play a song at, which is its ReplayGain when the setting is
@@ -963,6 +1113,16 @@ impl Worker {
     }
 
     fn toggle(&mut self) {
+        if let Some(hold) = &mut self.hold {
+            hold.play = !hold.play;
+            self.state.playback = if hold.play {
+                Playback::Loading
+            } else {
+                Playback::Paused
+            };
+            self.publish();
+            return;
+        }
         match self.state.playback {
             Playback::Playing => {
                 self.output.pause();
@@ -984,6 +1144,14 @@ impl Worker {
     }
 
     fn seek(&mut self, position_ms: u32) {
+        // A held song is opened again where the seek asked for.
+        if let Some(hold) = &mut self.hold {
+            hold.position_ms = position_ms;
+            self.state.position_ms = position_ms;
+            self.state.seek_sequence = self.state.seek_sequence.wrapping_add(1);
+            self.publish();
+            return;
+        }
         // The track the interface is asking about is the one being heard,
         // which is the front of the list. Anything joined onto the end of
         // it is sound from after the jump and goes with the rest.
@@ -1095,6 +1263,7 @@ impl Worker {
     /// back to its start: pressing play after an album has run out plays
     /// the album, which is what the button appears to promise.
     fn finish(&mut self) {
+        self.hold = None;
         self.open.clear();
         self.queue.rewind();
         self.restart(false);
@@ -1176,6 +1345,14 @@ impl Worker {
     /// that was already opened ahead of time is used instead of being
     /// opened again, which is what makes pressing Next quick as well.
     fn start(&mut self, play: bool, position_ms: u32) {
+        self.open_current(play, position_ms, false);
+    }
+
+    /// [`Worker::start`], or with `again` the same play of a song held
+    /// after its audio stopped arriving: that is not another play, for
+    /// listening time and media controls alike.
+    fn open_current(&mut self, play: bool, position_ms: u32, again: bool) {
+        self.hold = None;
         self.open.clear();
         self.state.playback = Playback::Loading;
         self.state.position_ms = position_ms;
@@ -1188,7 +1365,9 @@ impl Worker {
             Err(message) => return self.fail(message),
         };
         let track = local_track(&song);
-        self.note_replay(&track);
+        if !again {
+            self.note_replay(&track);
+        }
         self.state.track = Some(track);
         self.publish();
 
@@ -1218,6 +1397,11 @@ impl Worker {
                     rate,
                 ) {
                     Ok(decoder) => decoder,
+                    // Not unavailable: its audio did not arrive, and it is
+                    // held where it was to start until it does.
+                    Err(error) if decode::stalled(&error) => {
+                        return self.hold(&error, play, position_ms);
+                    }
                     Err(error) => return self.fail(error.to_string()),
                 }
             }
@@ -1226,6 +1410,9 @@ impl Worker {
         if position_ms > 0 {
             match decoder.seek(Duration::from_millis(u64::from(position_ms))) {
                 Ok(landed) => from = landed,
+                Err(error) if decode::stalled(&error) => {
+                    return self.hold(&error, play, position_ms);
+                }
                 Err(error) => log::warn!("cannot start {} part way in: {error}", song.id),
             }
         }
@@ -1299,6 +1486,7 @@ impl Worker {
     /// Playback stops, and the interface says why.
     fn fail(&mut self, message: String) {
         log::error!("{message}");
+        self.hold = None;
         self.open.clear();
         self.restart(false);
         self.state.playback = Playback::Stopped;
@@ -1383,7 +1571,7 @@ async fn artist_songs(client: &SubsonicClient, id: &str) -> Result<Vec<Child>, S
 /// that it does not sit on one of the runtime's workers.
 async fn open_ahead(
     client: &SubsonicClient,
-    http: reqwest::blocking::Client,
+    http: Http,
     cache: Option<Arc<Cache>>,
     known: Option<Child>,
     id: &str,
@@ -1606,5 +1794,118 @@ mod tests {
         // falls back to the song's first copy.
         assert_eq!(start_index(&list, Some("sonic:track:b"), Some(2)), 1);
         assert_eq!(start_index(&list, Some("sonic:track:b"), Some(9)), 1);
+    }
+
+    /// The first try is at once, because the stall was the wait; each try
+    /// after which no sound came back waits longer, and the third ends it.
+    #[test]
+    fn tries_that_bring_no_sound_back_wait_longer_and_then_give_up() {
+        let start = Instant::now();
+        let mut recoveries = Recoveries::default();
+        assert_eq!(recoveries.next(start), Some(Duration::ZERO));
+        recoveries.tried(start);
+        assert_eq!(recoveries.next(start), Some(RECOVERY_GAP));
+        recoveries.tried(start + RECOVERY_GAP);
+        assert_eq!(recoveries.next(start), Some(RECOVERY_GAP * 2));
+        recoveries.tried(start + RECOVERY_GAP * 3);
+        assert_eq!(recoveries.next(start + RECOVERY_GAP * 3), None);
+        // Ten minutes on, a network that failed then is asked again.
+        assert_eq!(
+            recoveries.next(start + UNPROVEN_WINDOW + RECOVERY_GAP * 3),
+            Some(Duration::ZERO)
+        );
+    }
+
+    /// A try counts as working once sound plays, and then it costs no
+    /// wait. Six in half an hour end it anyway: a connection that dies
+    /// every few minutes is a fault worth showing.
+    #[test]
+    fn tries_that_worked_still_count_towards_the_half_hour() {
+        let start = Instant::now();
+        let minute = Duration::from_secs(60);
+        let mut recoveries = Recoveries::default();
+        for tried in 0..RECOVERY_TRIES as u32 {
+            let now = start + minute * tried;
+            assert_eq!(recoveries.next(now), Some(Duration::ZERO), "try {tried}");
+            recoveries.tried(now);
+            recoveries.worked();
+        }
+        assert_eq!(recoveries.next(start + minute * 6), None);
+        // The first has aged out of the half hour.
+        assert_eq!(
+            recoveries.next(start + RECOVERY_WINDOW),
+            Some(Duration::ZERO)
+        );
+    }
+
+    /// A worker with no device open and nothing playing, enough to hold a
+    /// song and take commands about it.
+    fn idle_worker() -> (Worker, tokio::runtime::Runtime) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime");
+        let client = Arc::new(SubsonicClient::new(
+            crate::http_client_builder().build().expect("a client"),
+            Arc::new(crate::api::activity::NetActivity::default()),
+            20,
+        ));
+        let (replies, commands) = std::sync::mpsc::channel();
+        let worker = Worker::new(
+            &EngineConfig::default(),
+            client,
+            runtime.handle().clone(),
+            super::super::source::tests::http(),
+            commands,
+            replies,
+            Shared {
+                notify: Arc::new(|_| {}),
+                state: Arc::default(),
+                queue: Arc::default(),
+            },
+        );
+        (worker, runtime)
+    }
+
+    /// Pause during a stall shows at once and holds: the song is not
+    /// opened again until Play, and a seek moves where it will open.
+    #[test]
+    fn a_pause_during_a_stall_keeps_the_song_paused() {
+        let (mut worker, _runtime) = idle_worker();
+        worker.hold(&anyhow::anyhow!("the audio stream stopped"), true, 61_000);
+        assert_eq!(worker.state.playback, Playback::Loading);
+        assert_eq!(worker.state.position_ms, 61_000);
+        assert_eq!(worker.state.error, None, "not unavailable, held");
+
+        worker.handle(PlayerCommand::Toggle);
+        assert_eq!(worker.state.playback, Playback::Paused);
+        worker.pick_up();
+        assert!(worker.hold.is_some_and(|hold| !hold.play), "not opened");
+        assert_eq!(worker.state.playback, Playback::Paused);
+
+        worker.handle(PlayerCommand::Seek(30_000));
+        assert_eq!(worker.hold.map(|hold| hold.position_ms), Some(30_000));
+        assert_eq!(worker.state.position_ms, 30_000);
+
+        worker.handle(PlayerCommand::Toggle);
+        assert_eq!(worker.state.playback, Playback::Loading);
+        assert!(worker.hold.is_some_and(|hold| hold.play));
+    }
+
+    /// Past the budget, a stall is what it was before: playback stops and
+    /// says why.
+    #[test]
+    fn a_stall_after_too_many_tries_stops_with_its_error() {
+        let (mut worker, _runtime) = idle_worker();
+        let now = Instant::now();
+        for _ in 0..UNPROVEN_TRIES {
+            worker.recoveries.tried(now);
+        }
+        worker.hold(&anyhow::anyhow!("the audio stream stopped"), true, 61_000);
+        assert!(worker.hold.is_none());
+        assert_eq!(worker.state.playback, Playback::Stopped);
+        assert_eq!(
+            worker.state.error.as_deref(),
+            Some("the audio stream stopped")
+        );
     }
 }

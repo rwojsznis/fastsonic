@@ -181,6 +181,21 @@ Explicit `PULSE_PROP_application.name`, `PULSE_PROP_application.icon_name` and
 `PULSE_PROP_stream.description` values take precedence. PipeWire's own ALSA
 plugin names the stream after the program.
 
+A connection can die without closing when the computer moves to another
+network, a VPN comes up or a cable replaces Wi-Fi: the song's audio stops
+arriving, and a request for the next song on a connection kept from before
+gets no answer. A wait for the server, for an answer or for more of a song,
+gives up after 7 seconds with no bytes at all; a slow connection that still
+delivers is not cut off. The song is then held where its sound got to,
+shown loading rather than failed, and asked for again from that byte with
+an HTTP `Range` request on a new connection, so nothing is skipped and the
+next song does not start in its place. For 90 seconds after such a failure
+no connection kept from before is used, which outlasts them all. Pause
+during the hold keeps the song paused until Play, and a seek moves where it
+opens. A retry is made at once; one after which no sound played waits 2
+seconds, then 4. Three of those in ten minutes, or six retries in half an
+hour in all, end the recovery, and the song stops with the error as before.
+
 On macOS, playback declares a user-initiated activity while a song plays or
 loads, so App Nap does not slow the engine down when another application
 covers Fastsonic. Pausing, stopping, an output error or signing out releases
