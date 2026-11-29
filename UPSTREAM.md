@@ -908,3 +908,88 @@ Declined:
   website and its docs publishing (`672d665f`, `0afc9bcb`, `d3ad3a61`,
   `733c1684`, `b54adb16`, `52863632`), the release notes (`0a8a409e`) and
   the release itself (`aae7452b`).
+
+## Sync through upstream 0.17.3
+
+`upstream/v0.17.3` is recorded as the second parent of the Fastsonic sync
+commit. Every portable commit in the range was ported in its own fork
+commit, whose message names the upstream commit and how it was adapted.
+Most of the range is Soloist, Spotify's own services, and egui, winit and
+librespot fork revisions.
+
+Taken and adapted to Fastsonic:
+
+- A song whose audio stops arriving after a network change is held where
+  it got to and opened again from that byte on a new connection
+  (`95bdd4d4`, `43cd847d`, `9ff5879e`). Upstream's fix reconnects
+  librespot's session; here the engine's own stream gives up on a wait
+  after 7 s without a byte instead of reqwest's 30 s, which also froze
+  Pause and Next, and keeps upstream's limits: a retry counts as working
+  only once sound plays, three that brought none back in ten minutes or
+  six in half an hour end it.
+- Full screen lyrics stop growing the font atlas without bound
+  (`c31bba55`) and paint their backdrop as one layer (`8c539711`); the
+  MilkDrop backdrop is untouched.
+- A cover whose cached bytes do not decode is dropped and read again after
+  5 and 10 s (`458694db`). The fork has no network event like upstream's,
+  so going back online is read from the power state's online flag, which
+  Linux does not report.
+- The mini player's playlist shapes and orders right-to-left text with
+  harfrust (`eaaf3c6c`), already built for epaint, so no crate is added.
+- A skin window on the seam of two differently scaled displays stops
+  resizing every frame (`721bb03f`).
+- The worn skin is read again when its file is rewritten (`b717bbc5`).
+  Upstream watches the skins folder with `notify`; the fork polls the one
+  worn file once a second while the mini player is open, adding no crate.
+- Cmd+F and Ctrl+F select the search query (`2221816a`).
+- A playlist id that is not plain letters, digits, `.`, `_` or `-` names
+  its disk cache in hex (`7327f842`). The other half, a cache read on
+  every frame, never happened here: the read is asked once with the
+  playlist's first page.
+- Windows gives the main window its minimum size back after leaving it
+  tiny (`5183622a`).
+- Windows frames are paced with `DwmFlush` instead of a vsync swap
+  (`4aea9209`). Upstream moved to an egui fork revision (emilk/egui#8900,
+  unmerged); this fork turns eframe's vsync off on Windows and waits for
+  the compositor at the start of each frame. Not run on Windows.
+- The title bar's drag area is no Tab stop (fastframe `329fb7d`, with the
+  fastframe 0.17.2 bump `510456f1`).
+- `fastsonic.log` is kept under 10 MiB (`71e515d4`, fastframe `aca8301`),
+  in the fork's own log writer.
+- The Nix flake's lock moves to a current nixos-unstable (`7b5bf364`).
+- CI: Windows caches keyed on the MSVC version (`dd606d11`),
+  download-artifact v8 (`915ccca4`) and action-gh-release v3
+  (`33e852c5`).
+
+Already true here, or not applicable:
+
+- `9d40c94a`: the fork's notch overlay already orders its panel only when
+  it changes.
+- `36efbad0`: `getAlbum`'s songs carry their `albumId`, so the playing
+  title already links to its album.
+- `15336660`, `0d3422ba`: the fork's CI has no Nix job.
+- `e421c3c3`: the fork's Flatpak does not use the shared keyring; the
+  credential is in `credentials.json`.
+
+Declined:
+
+- Soloist (`5e3cf01f`, `3db0017f`, `af4d38fa`, `3cd84315`, `ed9d8ab9`,
+  `5491bc92`, `6fed6e24`, `b6685899`, `8a3b53a6`, `fb668f6f`, `a5fb7f35`,
+  `f87451b0`, `f2039da8`, `cf823e62`, `6b4b8936`).
+- Spotify and librespot: Liked Songs for non-ASCII account ids
+  (`98267c12`), autoplay after a lone song (`9f64f4a7`), adder names
+  (`d7731935`), Sonos volume (`e1addc59`), seeks on another device
+  (`33e67be2`), the waiting load and refused audio keys (`8b6270d0`,
+  `01919f79`) and local files (`2a1d48ca`).
+- The egui and winit fork revisions for a display going away
+  (`837030b7`: Wayland outputs bound after a round trip, macOS redraws
+  held during a scale change, winit's half of the Windows minimum size).
+  None is released or merged upstream of crmne's forks, and this fork
+  keeps egui and winit from crates.io. A Wayland session that adds and
+  removes a monitor while Fastsonic sits in the tray can still lose its
+  connection when the window comes back.
+- Upstream's self-updater: the rest of fastframe 0.17 and the Windows
+  restart toast (`a3bd0f28`). The fork's update check only links to the
+  release.
+- Takt (`e18b7316`, `10f68a13`), the website (`de570710`, `e457255b`),
+  the release notes (`4510aef6`) and the release itself (`4b606de5`).
