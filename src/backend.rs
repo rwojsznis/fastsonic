@@ -1295,10 +1295,7 @@ impl Worker {
         };
         let events = self.events.clone();
         let waker = self.waker.clone();
-        let path = self
-            .dirs
-            .account_playlist_cache_dir(&account)
-            .join(format!("{id}.json"));
+        let path = self.dirs.playlist_cache_file(&account, &id);
         tokio::spawn(async move {
             let Ok(cached) = read_cached_playlist(path).await else {
                 return;
@@ -1317,10 +1314,7 @@ impl Worker {
         let Some(account) = self.account.clone() else {
             return;
         };
-        let path = self
-            .dirs
-            .account_playlist_cache_dir(&account)
-            .join(format!("{id}.json"));
+        let path = self.dirs.playlist_cache_file(&account, &id);
         tokio::spawn(async move {
             let cached = CachedPlaylist { snapshot, items };
             if let Err(error) = write_cached_playlist(path.clone(), cached).await {

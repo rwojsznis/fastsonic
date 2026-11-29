@@ -206,6 +206,12 @@ impl AppDirs {
         self.playlist_cache_dir().join(account_id)
     }
 
+    /// Where one playlist's songs are kept for an account.
+    pub fn playlist_cache_file(&self, account_id: &str, playlist_id: &str) -> PathBuf {
+        self.account_playlist_cache_dir(account_id)
+            .join(format!("{}.json", file_name_component(playlist_id)))
+    }
+
     /// Creates the three folders. State holds the credential, the history
     /// and the logs, so a state folder made here is its owner's alone. It
     /// comes first because on macOS it is the configuration's folder too.
@@ -215,6 +221,24 @@ impl AppDirs {
         create_dir(&self.config, Access::Default)?;
         create_dir(&self.cache, Access::Default)
     }
+}
+
+/// A server's id as one file name. Subsonic ids are opaque: Navidrome's are
+/// letters and digits and keep their name, so caches written before stay
+/// found, but another server's may hold a slash, a colon or anything else a
+/// file system refuses. Those are hex encoded behind a `~`, which no plain
+/// id contains.
+fn file_name_component(id: &str) -> String {
+    let plain = !id.is_empty()
+        && !id.starts_with('.')
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+    if plain {
+        return id.to_string();
+    }
+    let hex: String = id.bytes().map(|byte| format!("{byte:02x}")).collect();
+    format!("~{hex}")
 }
 
 /// What the executable's folder says about this copy.
@@ -720,6 +744,41 @@ mod tests {
         assert!(matches!(mode, Mode::Fallback { .. }), "{mode:?}");
         assert!(!app.join("fastsonic-data").exists());
         assert!(!app.join("fastsonic-data.partial").exists());
+    }
+
+    /// Plain ids keep the file names their caches already have; any other
+    /// id gets a name every file system accepts, inside the account's own
+    /// folder.
+    #[test]
+    fn playlist_cache_files_have_names_every_system_accepts() {
+        let dirs = AppDirs {
+            config: PathBuf::from("/data/config"),
+            state: PathBuf::from("/data/state"),
+            cache: PathBuf::from("/data/cache"),
+        };
+        let account = dirs.account_playlist_cache_dir("alice@music.example");
+        for id in [
+            "4jQ8sR2kVw9Xz1",
+            "0f3c2b1a-77e4-4c1d-9a0b-5e6f7a8b9c0d",
+            "42",
+        ] {
+            assert_eq!(
+                dirs.playlist_cache_file("alice@music.example", id),
+                account.join(format!("{id}.json"))
+            );
+        }
+        assert_eq!(
+            dirs.playlist_cache_file("alice@music.example", "mix/2024:best"),
+            account.join("~6d69782f323032343a62657374.json")
+        );
+        for id in ["..", ".", "", "a/b", "a\\b", "con:", "Björk", "a b"] {
+            let name = file_name_component(id);
+            assert!(name.starts_with('~'), "{id:?} kept as {name:?}");
+            assert!(
+                name[1..].bytes().all(|byte| byte.is_ascii_hexdigit()),
+                "{id:?} named {name:?}"
+            );
+        }
     }
 
     #[test]
