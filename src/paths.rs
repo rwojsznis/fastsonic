@@ -20,7 +20,12 @@ const PORTABLE_MARKER: (&str, &str) = ("fastsonic-portable.txt", "fastsonic-port
 const DATA_FOLDER: &str = "fastsonic-data";
 /// Entries of the state folder a new portable folder does not copy: the
 /// logs of the installed copy's runs.
-const NOT_COPIED: &[&str] = &["fastsonic.log", "fastsonic.previous.log", "panic.log"];
+const NOT_COPIED: &[&str] = &[
+    "fastsonic.log",
+    "fastsonic.1.log",
+    "fastsonic.previous.log",
+    "panic.log",
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppDirs {
@@ -163,6 +168,12 @@ impl AppDirs {
     /// The log of the run before, kept when the current one starts.
     pub fn previous_log_file(&self) -> PathBuf {
         self.state.join("fastsonic.previous.log")
+    }
+
+    /// Where the current run's log goes once it is full, so a new one can
+    /// start: the lines before those in [`AppDirs::log_file`].
+    pub fn full_log_file(&self) -> PathBuf {
+        self.state.join("fastsonic.1.log")
     }
 
     /// Where a panic is recorded before the process dies of it.
@@ -495,6 +506,7 @@ mod tests {
             fs::write(installed.state.join("credentials.json"), "signed in").unwrap();
             fs::write(installed.state.join("fastsonic.log"), "old run").unwrap();
             fs::write(installed.state.join("fastsonic.previous.log"), "older run").unwrap();
+            fs::write(installed.state.join("fastsonic.1.log"), "full run").unwrap();
             fs::create_dir_all(&installed.cache).unwrap();
             fs::write(installed.cache.join("art.bin"), "rebuildable").unwrap();
             Self {

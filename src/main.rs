@@ -445,7 +445,12 @@ fn main() -> eframe::Result<()> {
     } else {
         None
     };
-    if let Err(error) = log_file.open(&dirs.log_file(), &dirs.previous_log_file()) {
+    let log_paths = LogPaths {
+        current: &dirs.log_file(),
+        previous: &dirs.previous_log_file(),
+        full: &dirs.full_log_file(),
+    };
+    if let Err(error) = log_file.open(&log_paths, LOG_LIMIT) {
         log::warn!("not keeping a log file: {error}");
     }
 
@@ -759,7 +764,7 @@ struct LogFile(std::sync::Arc<std::sync::Mutex<LogSink>>);
 
 enum LogSink {
     Pending(Vec<u8>),
-    Open(std::fs::File),
+    Open(OpenLog),
     Off,
 }
 
@@ -769,17 +774,85 @@ impl Default for LogSink {
     }
 }
 
-impl LogFile {
-    /// Starts `path` afresh, keeping the earlier run's file as `previous`,
-    /// so a run that hung and was killed still has its log after the
-    /// restart. Without a file, logging stays on stderr.
-    fn open(&self, path: &std::path::Path, previous: &std::path::Path) -> std::io::Result<()> {
+/// The size a log file is kept under. A repeated warning once grew
+/// upstream's log to 155 GB; 10 MiB holds days of ordinary use and a
+/// verbose run's detail, and still attaches to a GitHub issue.
+const LOG_LIMIT: u64 = 10 * 1024 * 1024;
+
+/// An earlier run's log this many times [`LOG_LIMIT`] is deleted at start
+/// rather than kept: only a version without the limit leaves one.
+const HUGE_LOG_FACTOR: u64 = 10;
+
+/// Where the run's log goes and where it moves once full.
+struct LogPaths<'a> {
+    current: &'a std::path::Path,
+    previous: &'a std::path::Path,
+    full: &'a std::path::Path,
+}
+
+/// The open log, which counts what it writes instead of asking the system
+/// for its size on every line.
+struct OpenLog {
+    path: std::path::PathBuf,
+    full: std::path::PathBuf,
+    /// `None` once a new file could not be made: lines go to stderr alone.
+    file: Option<std::fs::File>,
+    written: u64,
+    limit: u64,
+}
+
+impl OpenLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<()> {
         use std::io::Write;
+        let size = u64::try_from(buf.len()).unwrap_or(u64::MAX);
+        if self.written > 0 && self.written.saturating_add(size) > self.limit {
+            self.start_over();
+        }
+        if let Some(file) = &mut self.file {
+            file.write_all(buf)?;
+            self.written = self.written.saturating_add(size);
+        }
+        Ok(())
+    }
+
+    /// Moves the full log aside, replacing an older full one, and starts a
+    /// new one, so the run keeps between one and two files of its latest
+    /// lines.
+    fn start_over(&mut self) {
+        // Windows renames no open file.
+        drop(self.file.take());
+        self.written = 0;
+        // When the rename fails the new file replaces the full one: a short
+        // log is better than one without a limit.
+        let _ = std::fs::rename(&self.path, &self.full);
+        self.file = fastsonic::util::open_log(&self.path, &mut truncating()).ok();
+    }
+}
+
+fn truncating() -> std::fs::OpenOptions {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    options
+}
+
+impl LogFile {
+    /// Starts `paths.current` afresh, keeping the earlier run's file as
+    /// `paths.previous`, so a run that hung and was killed still has its log
+    /// after the restart. The file is kept under `limit` bytes by moving it
+    /// to `paths.full` when it fills. Without a file, logging stays on
+    /// stderr.
+    fn open(&self, paths: &LogPaths<'_>, limit: u64) -> std::io::Result<()> {
         // The earlier run's log is worth more than a failed rename: the new
         // file is made either way.
-        if std::fs::rename(path, previous).is_ok() {
+        if std::fs::rename(paths.current, paths.previous).is_ok() {
             // A version before logs were private left it readable by others.
-            fastsonic::util::make_log_private(previous);
+            fastsonic::util::make_log_private(paths.previous);
+        }
+        let huge = limit.saturating_mul(HUGE_LOG_FACTOR);
+        if std::fs::symlink_metadata(paths.previous)
+            .is_ok_and(|found| found.is_file() && found.len() > huge)
+        {
+            let _ = std::fs::remove_file(paths.previous);
         }
         let mut sink = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
         let pending = match std::mem::replace(&mut *sink, LogSink::Off) {
@@ -789,15 +862,16 @@ impl LogFile {
                 return Ok(());
             }
         };
-        let mut file = fastsonic::util::open_log(
-            path,
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true),
-        )?;
-        file.write_all(&pending)?;
-        *sink = LogSink::Open(file);
+        let file = fastsonic::util::open_log(paths.current, &mut truncating())?;
+        let mut log = OpenLog {
+            path: paths.current.to_owned(),
+            full: paths.full.to_owned(),
+            file: Some(file),
+            written: 0,
+            limit,
+        };
+        log.write(&pending)?;
+        *sink = LogSink::Open(log);
         Ok(())
     }
 }
@@ -806,7 +880,7 @@ impl std::io::Write for LogFile {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match &mut *self.0.lock().unwrap_or_else(|poison| poison.into_inner()) {
             LogSink::Pending(pending) => pending.extend_from_slice(buf),
-            LogSink::Open(file) => file.write_all(buf)?,
+            LogSink::Open(log) => log.write(buf)?,
             LogSink::Off => {}
         }
         Ok(buf.len())
@@ -814,7 +888,9 @@ impl std::io::Write for LogFile {
 
     fn flush(&mut self) -> std::io::Result<()> {
         match &mut *self.0.lock().unwrap_or_else(|poison| poison.into_inner()) {
-            LogSink::Open(file) => file.flush(),
+            LogSink::Open(OpenLog {
+                file: Some(file), ..
+            }) => file.flush(),
             _ => Ok(()),
         }
     }
@@ -1408,13 +1484,72 @@ mod native_window_tests {
         std::fs::write(&previous, "an older run\n").unwrap();
         let mut log = LogFile::default();
         log.write_all(b"before\n").unwrap();
-        log.open(&path, &previous).unwrap();
+        let paths = LogPaths {
+            current: &path,
+            previous: &previous,
+            full: &dir.join("fastsonic.1.log"),
+        };
+        log.open(&paths, LOG_LIMIT).unwrap();
         log.write_all(b"after\n").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "before\nafter\n");
         assert_eq!(
             std::fs::read_to_string(&previous).unwrap(),
             "the run that hung\n"
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A log may reach its limit exactly; the line that would pass it
+    /// moves the full file aside, replacing an older full one, and starts a
+    /// new one.
+    #[test]
+    fn a_full_log_moves_aside_and_a_new_one_starts() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("fastsonic-log-full-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fastsonic.log");
+        let full = dir.join("fastsonic.1.log");
+        std::fs::write(&full, "an older full log\n").unwrap();
+        let paths = LogPaths {
+            current: &path,
+            previous: &dir.join("fastsonic.previous.log"),
+            full: &full,
+        };
+        let mut log = LogFile::default();
+        log.open(&paths, 13).unwrap();
+        log.write_all(b"first\n").unwrap();
+        log.write_all(b"second\n").unwrap();
+        let read = |path: &std::path::Path| std::fs::read_to_string(path).unwrap_or_default();
+        assert_eq!(read(&path), "first\nsecond\n", "exactly at the limit");
+        assert_eq!(read(&full), "an older full log\n");
+        log.write_all(b"third\n").unwrap();
+        assert_eq!(read(&path), "third\n");
+        assert_eq!(read(&full), "first\nsecond\n");
+        log.write_all(b"a line longer than the limit\n").unwrap();
+        assert_eq!(read(&path), "a line longer than the limit\n");
+        assert_eq!(read(&full), "third\n");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An earlier run's log far past the limit, which only a version
+    /// without one leaves, is deleted instead of kept.
+    #[test]
+    fn a_huge_earlier_log_is_deleted_at_start() {
+        let dir = std::env::temp_dir().join(format!("fastsonic-log-huge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fastsonic.log");
+        let previous = dir.join("fastsonic.previous.log");
+        let paths = LogPaths {
+            current: &path,
+            previous: &previous,
+            full: &dir.join("fastsonic.1.log"),
+        };
+        std::fs::write(&path, "x".repeat(101)).unwrap();
+        LogFile::default().open(&paths, 10).unwrap();
+        assert!(!previous.exists(), "over ten times the limit");
+        std::fs::write(&path, "x".repeat(100)).unwrap();
+        LogFile::default().open(&paths, 10).unwrap();
+        assert_eq!(std::fs::read_to_string(&previous).unwrap().len(), 100);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
