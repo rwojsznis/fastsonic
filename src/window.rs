@@ -849,6 +849,61 @@ pub fn set_fixed_size(on: bool) {
     FIXED_SIZE.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Points a wheel notch scrolls, as far as Chrome scrolls per notch: 120
+/// on Linux (X11 and Wayland), 40 per line macOS reports (the system
+/// accelerates the lines; egui's own default is the same 40), and 100 on
+/// Windows, for the system's default of three lines a notch
+/// ([`windows_wheel_step`] follows the setting).
+pub const WHEEL_STEP: f32 = if cfg!(target_os = "macos") {
+    40.0
+} else if cfg!(windows) {
+    100.0
+} else {
+    120.0
+};
+
+/// Points a wheel notch scrolls on Windows when a notch scrolls `lines`
+/// lines in the system's mouse settings: Chrome's 100/3 points a line.
+/// `None` (the setting could not be read) and "one screen at a time"
+/// (`u32::MAX`) give [`WHEEL_STEP`], as egui has no way to scroll a page
+/// per notch; zero lines, which scrolls nothing in other apps, gives zero.
+pub fn windows_wheel_step(lines: Option<u32>) -> f32 {
+    match lines {
+        Some(u32::MAX) | None => WHEEL_STEP,
+        Some(lines) => lines as f32 * 100.0 / 3.0,
+    }
+}
+
+/// The points a wheel notch scrolls here, with the Windows setting read
+/// once a run.
+pub fn wheel_step() -> f32 {
+    #[cfg(windows)]
+    {
+        static STEP: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        *STEP.get_or_init(|| windows_wheel_step(windows_wheel_lines()))
+    }
+    #[cfg(not(windows))]
+    {
+        WHEEL_STEP
+    }
+}
+
+/// How many lines a wheel notch scrolls (Settings, Bluetooth & devices,
+/// Mouse), `u32::MAX` for a screen at a time, or `None` when it cannot be
+/// read.
+#[cfg(windows)]
+fn windows_wheel_lines() -> Option<u32> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SPI_GETWHEELSCROLLLINES, SystemParametersInfoW,
+    };
+    let mut lines: u32 = 0;
+    // SAFETY: SPI_GETWHEELSCROLLLINES writes one UINT to the pointer, which
+    // points at `lines`, alive for the call.
+    let read =
+        unsafe { SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, (&raw mut lines).cast(), 0) };
+    (read != 0).then_some(lines)
+}
+
 /// The range a saved zoom is held to, as the Settings control offers it.
 const ZOOM_RANGE: std::ops::RangeInclusive<f32> = 0.5..=2.5;
 
@@ -1375,6 +1430,30 @@ mod tests {
         let full = br#"[{"id":12,"title":"Fastsonic","app_id":"fastsonic","pid":4242,
             "workspace_id":3,"is_focused":false,"is_floating":false,"is_urgent":false}]"#;
         assert_eq!(niri_window_id(full, 4242), Some(12));
+    }
+
+    #[test]
+    fn a_wheel_notch_is_as_far_as_chrome_scrolls_one() {
+        let expected = if cfg!(target_os = "macos") {
+            40.0
+        } else if cfg!(windows) {
+            100.0
+        } else {
+            120.0
+        };
+        assert_eq!(WHEEL_STEP, expected);
+        #[cfg(not(windows))]
+        assert_eq!(wheel_step(), WHEEL_STEP);
+    }
+
+    #[test]
+    fn a_windows_notch_follows_the_lines_setting() {
+        assert_eq!(windows_wheel_step(Some(3)), 100.0);
+        assert_eq!(windows_wheel_step(Some(6)), 200.0);
+        assert_eq!(windows_wheel_step(Some(1)), 100.0 / 3.0);
+        assert_eq!(windows_wheel_step(Some(0)), 0.0);
+        assert_eq!(windows_wheel_step(Some(u32::MAX)), WHEEL_STEP);
+        assert_eq!(windows_wheel_step(None), WHEEL_STEP);
     }
 
     #[test]

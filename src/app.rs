@@ -992,10 +992,12 @@ impl App {
                 pos[0], pos[1],
             )));
         }
-        // egui's consensus wheel speed is 40 points per line, about a third
-        // of what every other player scrolls per notch; trackpads report
-        // pixels and are unaffected (#32).
-        ctx.options_mut(|options| options.input_options.line_scroll_speed = 120.0);
+        // A wheel notch scrolls as far as it does in Chrome: egui's 40
+        // points a line is a third of that on Linux, and Windows follows the
+        // system's lines a notch; a trackpad that reports points is
+        // unaffected (#32).
+        let step = crate::window::wheel_step();
+        ctx.options_mut(|options| options.input_options.line_scroll_speed = step);
     }
 
     /// The textures of the skin and its pane belong to the last window.
@@ -9017,6 +9019,18 @@ mod tests {
         }
         assert!(shelf_left < initial_left, "Shift+wheel must move the shelf");
         assert_eq!(page_offset, 0.0, "the enclosing page must stay put");
+    }
+
+    /// A window scrolls as far per wheel notch as Chrome does on its
+    /// platform, not egui's 40 points a line everywhere.
+    #[test]
+    fn a_wheel_notch_scrolls_as_far_as_in_chrome() {
+        let mut app = headless_app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        let speed = ctx.options(|options| options.input_options.line_scroll_speed);
+        app.backend.shutdown();
+        assert_eq!(speed, crate::window::wheel_step());
     }
 
     #[test]

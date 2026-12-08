@@ -160,6 +160,10 @@ features; Navidrome-only personalisation sections may be empty.
 - Page Up and Page Down scroll the page by a screen, and Home and End go to
   its top and bottom. A text field, an open menu or a dialog keeps these
   keys, and they leave the selected songs as they are.
+- A mouse wheel notch scrolls as far as it does in Chrome: 120 points on
+  Linux, 40 for each line macOS reports, and on Windows 100 for the
+  default of three lines a notch, following the lines set under Mouse in
+  Windows Settings.
 - Right-click a song, playlist, album, or artist for actions such as Play
   next, star, add to playlist, and copy link.
   In **Add to playlist**, each playlist shows its cover; type to filter,
