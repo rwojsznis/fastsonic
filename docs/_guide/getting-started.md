@@ -183,7 +183,11 @@ features; Navidrome-only personalisation sections may be empty.
 
 Choose the microphone button in the player bar, or press **L**, to open lyrics.
 Synced lyrics follow the playing line automatically. Scroll to pause following,
-choose **Follow** to resume it, or choose a line to seek there. The expand
+choose **Follow** to resume it, or choose a line to seek there.
+Scrolling to the end of synced lyrics removes the empty room once the lines
+below the sung line fill the view. Near the end, just enough room remains for
+the sung line to reach its follow position about a fifth of the way down.
+Untimed lyrics stop with only a small margin below the last line. The expand
 button in the lyrics panel or at the right of the player bar, or **F** when no
 text field has focus, opens the full-screen view;
 press **F** or **Esc**, or choose the shrink button, to return to the previous
