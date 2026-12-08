@@ -98,7 +98,10 @@ cache's files are never rewritten in place. Each is written to a temporary
 file beside it (a hidden `.<name>.<number>.tmp`), flushed to the disk, and
 then moved over the old file, so a crash or a power cut leaves the old
 contents or the new ones, never half of either; a write that fails removes
-its temporary file and leaves the old file as it was. On Linux and macOS,
+its temporary file and leaves the old file as it was. When one of them is a
+symbolic link, as a dotfiles manager leaves, the link stays and the file it
+leads to is replaced, through a temporary file beside that one; a loop of
+links writes nothing. On Linux and macOS,
 `history.json`, `credentials.json` and the three logs are written readable by
 your account only, and so is a log an older version left readable by others
 (a link at a log's path keeps its target's permissions). A state folder

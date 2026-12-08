@@ -413,16 +413,18 @@ pub fn write_private(path: &std::path::Path, contents: impl AsRef<[u8]>) -> std:
 /// uses, in this process or another, synced to the disk before it moves
 /// over the target (written through on Windows), and then the folder is
 /// synced so the move itself lasts (Unix). If anything fails, `path` keeps
-/// its old contents and the temporary file is removed. Syncing can take a
-/// while on a busy disk, so the UI thread hands its writes to a
-/// [`crate::file_writer::FileWriter`] instead, and is refused here once
-/// [`mark_ui_thread`] has marked it.
+/// its old contents and the temporary file is removed. When `path` is a
+/// symbolic link (a dotfiles manager's, say), the link stays and the file
+/// it leads to is replaced. Syncing can take a while on a busy disk, so the
+/// UI thread hands its writes to a [`crate::file_writer::FileWriter`]
+/// instead, and is refused here once [`mark_ui_thread`] has marked it.
 pub fn write_with(
     path: &std::path::Path,
     access: Access,
     fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     refuse_ui_thread(path);
+    let path = &follow_links(path)?;
     let folder = match path.parent() {
         Some(folder) if !folder.as_os_str().is_empty() => folder,
         _ => std::path::Path::new("."),
@@ -445,6 +447,46 @@ pub fn write_with(
         let _ = std::fs::remove_file(&temporary);
     }
     result
+}
+
+/// How many symbolic links [`follow_links`] follows before it gives up, as
+/// Linux does.
+const MAX_LINKS: usize = 40;
+
+/// The file `path` names once the symbolic links at its end are followed,
+/// or `path` itself when it is not a link. The file need not exist.
+///
+/// A dotfiles manager keeps the settings in its repository and leaves a link
+/// where the app looks. Moving the new file over the link would put a plain
+/// file in its place, and the copy the user keeps would stop being the one
+/// the app uses. Writing beside the file the link leads to keeps the move
+/// within one folder, and so in one step. Links among the folders on the
+/// way are the system's to follow.
+///
+/// More links than [`MAX_LINKS`], as a link that leads back to itself has,
+/// is an error, and so is a path that cannot be looked at: nothing is
+/// written then.
+fn follow_links(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    let mut file = path.to_path_buf();
+    for _ in 0..=MAX_LINKS {
+        match file.symlink_metadata() {
+            Ok(found) if found.file_type().is_symlink() => {}
+            Ok(_) => return Ok(file),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(file),
+            Err(error) => return Err(error),
+        }
+        // A relative target starts at the link's folder; an absolute one
+        // replaces it.
+        let target = std::fs::read_link(&file)?;
+        file = match file.parent() {
+            Some(folder) => folder.join(target),
+            None => target,
+        };
+    }
+    Err(std::io::Error::other(format!(
+        "{} leads through more than {MAX_LINKS} symbolic links",
+        path.display()
+    )))
 }
 
 /// A name beside `path` that no other write uses at the same time:
@@ -731,6 +773,86 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "secret");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A dotfiles manager's link stays, and the file in its repository is
+    /// the one that changes.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_stays_and_the_file_it_leads_to_is_replaced() {
+        let dir = scratch("link");
+        let kept = dir.join("dotfiles/settings.json");
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        std::fs::write(&kept, "old").unwrap();
+        let config = dir.join("config");
+        std::fs::create_dir(&config).unwrap();
+        let link = config.join("settings.json");
+        std::os::unix::fs::symlink("../dotfiles/settings.json", &link).unwrap();
+
+        write_file(&link, "new").unwrap();
+
+        let still_a_link = link.symlink_metadata().unwrap().file_type().is_symlink();
+        let contents = std::fs::read_to_string(&kept).unwrap();
+        let left = (
+            temporary_files(&config),
+            temporary_files(kept.parent().unwrap()),
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(still_a_link);
+        assert_eq!(contents, "new");
+        assert_eq!(left, (Vec::new(), Vec::new()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_chain_of_links_is_followed_to_its_file() {
+        let dir = scratch("link-chain");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("file");
+        let middle = dir.join("middle");
+        let first = dir.join("first");
+        std::os::unix::fs::symlink(&file, &middle).unwrap();
+        std::os::unix::fs::symlink("middle", &first).unwrap();
+
+        write_file(&first, "through two links").unwrap();
+
+        let links =
+            [&first, &middle].map(|link| link.symlink_metadata().unwrap().file_type().is_symlink());
+        let contents = std::fs::read_to_string(&file).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(links, [true, true]);
+        assert_eq!(contents, "through two links");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_leads_back_to_itself_writes_nothing() {
+        let dir = scratch("link-loop");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        std::os::unix::fs::symlink(&b, &a).unwrap();
+        std::os::unix::fs::symlink(&a, &b).unwrap();
+
+        let error = write_file(&a, "lost").unwrap_err();
+
+        let still_a_link = a.symlink_metadata().unwrap().file_type().is_symlink();
+        let left = temporary_files(&dir);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(error.to_string().contains("symbolic links"), "{error}");
+        assert!(still_a_link);
+        assert!(left.is_empty());
+    }
+
+    #[test]
+    fn a_path_that_is_not_a_link_is_written_where_it_is() {
+        let dir = scratch("no-link");
+        let path = dir.join("missing/settings.json");
+        assert_eq!(follow_links(&path).unwrap(), path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{}").unwrap();
+        let found = follow_links(&path).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(found, path);
     }
 
     #[cfg(unix)]
