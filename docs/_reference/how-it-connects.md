@@ -236,8 +236,11 @@ keeps the display on, and a sleep you ask for still happens.
   than about a host, so that look sends nothing over the network. A check by
   hand always runs, and the daily one goes ahead on its own once the
   connection changes.
-- Settings can download optional MilkDrop preset packs from their documented
-  upstream sources.
+- The first time MilkDrop opens with an empty preset folder, in its own
+  window, in a mini player skin's visualizer, or behind full screen lyrics,
+  the two projectM preset packs are downloaded from GitHub (about 26 MB) and
+  stored in the config directory. Settings can download either pack from the
+  same place.
 
 There is no telemetry, analytics, inbound listener, receiver discovery,
 peer-to-peer traffic, or server-side playback control. TLS certificates use

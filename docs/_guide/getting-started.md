@@ -202,8 +202,9 @@ lyrics or a control, to put MilkDrop behind the words instead of the cover's
 art, and do the same again to bring the art back; Fastsonic remembers which
 you chose. **N** and **P** change the preset there. The picture is dimmed as
 far as it takes to keep the words clear, and holds still while the music is
-paused. It uses the presets you have: with none, the art stays. It follows the
-sound after the equalizer and before the volume, like every visualizer.
+paused. It uses the presets you have: with none, they are downloaded and the
+art stays until they arrive. It follows the sound after the equalizer and
+before the volume, like every visualizer.
 
 Click the album art in full screen lyrics to leave MilkDrop alone on the
 screen, edge to edge and at full brightness, even if it was off. Move the mouse

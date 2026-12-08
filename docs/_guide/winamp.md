@@ -124,7 +124,9 @@ Skins work with what Fastsonic has:
   picture arrives, and whenever there are no presets or the graphics card
   cannot draw it, they show the same bars or sound wave as the Winamp display.
   Either way the picture comes from the sound after the equalizer and before
-  the volume. Open MilkDrop once to download its presets.
+  the volume. With no presets, the area downloads them the first time it
+  shows, as MilkDrop's own window does, and the picture starts once they
+  arrive.
 - **Video** areas show the song's cover. Music has no video here, so a skin
   that waits for video to open its video view does not open it.
 - **File, CD, library and web** buttons do nothing: a skin plays what Fastsonic

@@ -466,6 +466,10 @@ fn is_plain_file_name(name: &str) -> bool {
 /// the packs keep theirs in folders by style and the names do not clash.
 /// Returns how many were written.
 pub fn fetch_pack(pack: &Pack, folder: &Path) -> Result<usize, String> {
+    // Refused before it leaves the machine: a test never fetches 26 MB.
+    if cfg!(test) {
+        return Err(format!("{}: no network in a test", pack.name));
+    }
     let http = crate::blocking_http_client_builder()
         .user_agent(concat!("fastsonic/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(300))
