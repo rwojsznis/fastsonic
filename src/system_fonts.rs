@@ -504,8 +504,14 @@ fn face_score(family: &str, weight: f32, han: &str, hint: &str) -> u32 {
     // The rest of a Noto set are the specialised cuts -- Nastaliq for Urdu
     // poetry, Rashi for rabbinic commentary, Kufi for display -- which are
     // correct typography for a body of text and wrong for a track title.
-    // Emoji and symbol faces do not necessarily include "sans" in their family names.
-    if !family.contains("sans") && !windows_own && hint != "emoji" && hint != "symbol" {
+    // Windows' own interface faces end in "UI" instead (Segoe UI, Yu Gothic
+    // UI), and Malgun Gothic, its Korean one, says neither. Emoji and
+    // symbol faces do not necessarily include "sans" in their family names.
+    let interface = family.contains("sans")
+        || family.ends_with(" ui")
+        || WINDOWS_INTERFACE.contains(&family)
+        || windows_own;
+    if !interface && hint != "emoji" && hint != "symbol" {
         score += 50;
     }
     for (fragment, penalty) in [
@@ -517,6 +523,16 @@ fn face_score(family: &str, weight: f32, han: &str, hint: &str) -> u32 {
         ("display", 80),
         ("condensed", 60),
         ("caption", 40),
+        // Novelty and handwriting faces: Comic Sans MS calls itself sans
+        // and maps Armenian, but is no interface face.
+        ("comic", 80),
+        ("script", 80),
+        ("print", 80),
+        ("handwriting", 80),
+        // Faces mapping many scripts thinly (Arial Unicode MS, Lucida Sans
+        // Unicode), often without the shaping complex scripts need, serve
+        // only where nothing better covers the script.
+        ("unicode", 60),
     ] {
         if family.contains(fragment) {
             score += penalty;
@@ -536,6 +552,10 @@ fn face_score(family: &str, weight: f32, han: &str, hint: &str) -> u32 {
     }
     score
 }
+
+/// Windows' interface faces whose names say neither "sans" nor "UI".
+#[cfg(not(target_os = "macos"))]
+const WINDOWS_INTERFACE: &[&str] = &["malgun gothic"];
 
 /// The face Windows itself draws a script with, by the script's hint, where
 /// the face's name says neither the script nor "UI". Each counts as drawn
@@ -1249,5 +1269,44 @@ mod ranking_tests {
             face_score("ebrima", 400.0, "sc", "tai le"),
             face_score("ebrima", 400.0, "sc", "thai")
         );
+    }
+
+    /// Windows drew Armenian with Comic Sans MS, Hebrew with Lucida Sans
+    /// Unicode and Hangul with Arial Unicode MS: each tied with Windows'
+    /// own face and won on its file name.
+    #[test]
+    fn windows_own_faces_win_over_novelty_and_pan_unicode_ones() {
+        let score = |family: &str, hint: &str| face_score(family, 400.0, "sc", hint);
+        for (interface, others, hint) in [
+            (
+                "segoe ui",
+                &["comic sans ms", "segoe print", "segoe script", "arial"][..],
+                "armenian",
+            ),
+            ("segoe ui", &["lucida sans unicode"][..], "hebrew"),
+            ("segoe ui", &["comic sans ms", "sylfaen"][..], "georgian"),
+            (
+                "malgun gothic",
+                &["arial unicode ms", "gulim", "batang"][..],
+                "cjk",
+            ),
+            ("nirmala ui", &["arial unicode ms"][..], "bengali"),
+            ("leelawadee ui", &["arial unicode ms"][..], "thai"),
+        ] {
+            for other in others {
+                assert!(
+                    score(interface, hint) < score(other, hint),
+                    "{interface} over {other} for {hint}"
+                );
+            }
+        }
+        // A novelty face loses even to a plain face that is not sans.
+        assert!(score("arial", "armenian") < score("comic sans ms", "armenian"));
+        assert!(score("noto sans cjk sc", "cjk") < score("malgun gothic", "cjk"));
+        // A face drawn for the script still beats Windows' own, except where
+        // Windows' interface face is chosen outright.
+        if !cfg!(windows) {
+            assert!(score("noto sans bengali", "bengali") < score("nirmala ui", "bengali"));
+        }
     }
 }
