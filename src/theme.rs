@@ -378,6 +378,9 @@ fn install_fonts(ctx: &egui::Context) {
         if offset.abs() > 0.001 {
             data.tweak.y_offset_factor = offset;
         }
+        if let Some(weight) = crate::system_fonts::regular_weight(&font.bytes, font.index) {
+            data.tweak.coords = VariationCoords::new([(b"wght", weight)]);
+        }
         fonts.font_data.insert(font.name.clone(), Arc::new(data));
         for family in fonts.families.values_mut() {
             family.push(font.name.clone());

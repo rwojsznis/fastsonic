@@ -60,7 +60,9 @@ Apple developer account running.
 - System font fallbacks for titles in scripts Inter does not cover, and for
   the styled, circled and Javanese letters people put in names; Arabic is
   enlarged to read as large as the Latin text around it, and Windows prefers
-  its interface fonts for Arabic, Hebrew, Thai, and Indic scripts.
+  its interface fonts for Arabic, Hebrew, Thai, and Indic scripts. A
+  variable fallback font is drawn at regular weight, so Chinese, Japanese
+  and Korean are not thin beside Latin.
 - A player-bar spectrum or waveform that follows post-EQ sound and stays
   lively at zero volume, off by default. Click empty bar space to cycle modes;
   it draws at 30 or 60 frames a second, the screen's rate, or uncapped.

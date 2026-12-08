@@ -116,6 +116,20 @@ pub(crate) fn draws(font: &skrifa::FontRef, character: char) -> bool {
         .is_some_and(|glyph| outlines.get(glyph).is_some())
 }
 
+/// The weight to draw a variable fallback face at: regular (400), held to
+/// the face's own range, or `None` for a face without a weight axis, which
+/// keeps its weight. A variable CJK face can default to Thin (100), as
+/// Noto Sans CJK's does, and fallbacks are picked as regular faces.
+pub(crate) fn regular_weight(bytes: &[u8], index: u32) -> Option<f32> {
+    use skrifa::MetadataProvider as _;
+    let font = skrifa::FontRef::from_index(bytes, index).ok()?;
+    let axis = font
+        .axes()
+        .iter()
+        .find(|axis| axis.tag().to_be_bytes() == *b"wght")?;
+    Some(400.0_f32.clamp(axis.min_value(), axis.max_value()))
+}
+
 /// Whether a face already registered draws `probe`.
 #[cfg(any(not(target_os = "macos"), test))]
 fn already_draws(fonts: &[Fallback], probe: char) -> bool {
@@ -813,6 +827,35 @@ mod tests {
             "a face without heh is left alone"
         );
         assert!((arabic_scale(inter, b"not a font", 0) - 1.0).abs() < f32::EPSILON);
+    }
+
+    /// A variable face that defaults to Thin, as Noto Sans CJK's can, is
+    /// drawn at regular, held to its range; a static face keeps its weight,
+    /// and a collection's chosen face is the one read.
+    #[test]
+    fn variable_fallbacks_are_drawn_at_regular_weight() {
+        let fixture = |name: &str| {
+            std::fs::read(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures")
+                    .join(name),
+            )
+            .unwrap()
+        };
+        let variable = fixture("cjk/CjkVariableTest.otf");
+        let thin_by_default = skrifa::FontRef::new(&variable).is_ok_and(|font| {
+            use skrifa::MetadataProvider as _;
+            font.axes().iter().any(|axis| axis.default_value() == 100.0)
+        });
+        assert!(thin_by_default, "the fixture defaults to Thin");
+        assert_eq!(regular_weight(&variable, 0), Some(400.0));
+        let medium_to_black = fixture("cjk/CjkMediumToBlackTest.otf");
+        assert_eq!(regular_weight(&medium_to_black, 0), Some(500.0));
+        let collection = fixture("cjk/CjkCollectionTest.ttc");
+        assert_eq!(regular_weight(&collection, 0), None, "the static Yi face");
+        assert_eq!(regular_weight(&collection, 1), Some(400.0));
+        assert_eq!(regular_weight(&fixture("yi/YiTest.ttf"), 0), None);
+        assert_eq!(regular_weight(b"not a font", 0), None);
     }
 
     #[test]
