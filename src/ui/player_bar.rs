@@ -771,11 +771,7 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
         } else {
             Icon::PlayFilled
         };
-        let hover = if palette.dark {
-            egui::Color32::WHITE
-        } else {
-            palette.text
-        };
+        let hover = palette.text_hover();
         let mut cell = centered(ui, disc);
         if theme::circle_button(
             &mut cell,
