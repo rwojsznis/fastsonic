@@ -336,7 +336,11 @@ fn read_theme(directory: &Path, filename: &str) -> Result<CustomTheme, String> {
 
 /// The palettes put in the themes folder on the first start, from
 /// fastframe-theme (see `assets/themes/README.md`).
-const BUNDLED: [(&str, &str); 10] = [
+const BUNDLED: [(&str, &str); 12] = [
+    (
+        "Alucard.json",
+        include_str!("../../assets/themes/Alucard.json"),
+    ),
     (
         "Catppuccin Frappe.json",
         include_str!("../../assets/themes/Catppuccin Frappe.json"),
@@ -352,6 +356,10 @@ const BUNDLED: [(&str, &str); 10] = [
     (
         "Catppuccin.json",
         include_str!("../../assets/themes/Catppuccin.json"),
+    ),
+    (
+        "Dracula.json",
+        include_str!("../../assets/themes/Dracula.json"),
     ),
     ("Nord.json", include_str!("../../assets/themes/Nord.json")),
     (
@@ -1075,7 +1083,10 @@ mod tests {
     fn every_bundled_palette_reads_with_its_base() {
         for (filename, text) in BUNDLED {
             let palette = parse_palette(text).unwrap_or_else(|error| panic!("{filename}: {error}"));
-            let light = matches!(filename, "Catppuccin Latte.json" | "Rose Pine Dawn.json");
+            let light = matches!(
+                filename,
+                "Alucard.json" | "Catppuccin Latte.json" | "Rose Pine Dawn.json"
+            );
             assert_eq!(palette.dark, !light, "{filename}");
             assert_ne!(palette.window, Palette::dark().window, "{filename}");
             assert_ne!(palette.window, Palette::light().window, "{filename}");
@@ -1129,9 +1140,9 @@ mod tests {
         std::fs::remove_dir_all(themes).unwrap();
     }
 
-    /// An upgrade from a version with the first eight palettes brings the
-    /// Catppuccin variants once, never over a file of the user's, and puts
-    /// no palette deleted before back.
+    /// An upgrade from a version without the Catppuccin variants brings
+    /// them once, never over a file of the user's, and puts no palette
+    /// deleted before back.
     #[test]
     fn an_upgrade_brings_the_catppuccin_variants_and_nothing_deleted() {
         let themes = scratch("bundled-catppuccin");

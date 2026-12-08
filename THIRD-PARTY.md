@@ -54,7 +54,8 @@ The palettes Fastsonic puts in the themes folder are copied unchanged from
 `crates/fastframe-theme/themes/` in [fastframe](https://github.com/crmne/fastframe),
 licensed MIT: Catppuccin, Catppuccin Latte, Nord, Ristretto, Rose Pine, Rose
 Pine Dawn, Rose Pine Moon and Tokyo Night from 0.1.5, commit `027ce53`, and
-Catppuccin Frappe and Catppuccin Macchiato from 0.19.0, commit `a7dc9bd`.
+Catppuccin Frappe and Catppuccin Macchiato (commit `a7dc9bd`) and Dracula and
+Alucard (commit `46a5634`) from 0.19.0.
 Fastsonic reads them with its own code rather than depending on
 `fastframe-theme`.
 
