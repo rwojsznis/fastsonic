@@ -993,3 +993,96 @@ Declined:
   release.
 - Takt (`e18b7316`, `10f68a13`), the website (`de570710`, `e457255b`),
   the release notes (`4510aef6`) and the release itself (`4b606de5`).
+
+## Sync through upstream 0.18.0
+
+`upstream/v0.18.0` is recorded as the second parent of the Fastsonic sync
+commit. Every portable commit in the range was ported in its own fork
+commit, whose message names the upstream commit and how it was adapted.
+Most of the range is Soloist, Spotify's own services, packaging and the
+move of the whole interface onto fastframe-ui.
+
+Taken and adapted to Fastsonic:
+
+- A search page filtered to Songs, Artists, Albums or Playlists loads the
+  next 50 of that kind as it scrolls (`1d47ddee`). Upstream pages
+  Spotify's ten-a-request search up to offset 1000; here a further page is
+  `search3` asked for one kind from its offset, with no cap, and the
+  Playlists filter, which `getPlaylists` capped at 50 too, pages its local
+  matches the same way.
+- The player bar names the playing song's format, such as `FLAC 24/44.1`
+  or `MP3 320`, in the accent colour when lossless (`8d13a965`). Upstream
+  reads it from Soloist's log; here the engine publishes what its decoder
+  opened, with the server's `bitRate` only while the stream is the file
+  the server described.
+- No empty room past the last lyric line, in the panel and full screen
+  (`69b4cf38`).
+- A MilkDrop pane, in a skin's visualizer or behind full screen lyrics,
+  fetches the preset packs the first time it shows with none (`b6e923d8`).
+- The play disc's hover follows the theme's text colour instead of white
+  (`6bc0a57d`); the fork has no episode page, upstream's other disc.
+- An error identical to the newest toast is not shown again while that
+  toast is under three seconds old (the toast half of `a8a3a0df`).
+- The taskbar vtable test skips a session with no taskbar window
+  (`5ab5560e`).
+- From fastframe 0.17.2 to 0.19.0, which arrive with `3647d912`, ported
+  into the fork's own code:
+  - A saved file whose path is a symbolic link stays a link; the write
+    replaces the file it points to (`4fa5c5d`).
+  - When copies run at once because the check for a running Fastsonic
+    could not be made, a start never replaces a log a running copy still
+    writes: the run before goes to the next free
+    `fastsonic.previous.N.log` (`c105a7a`, with the part of `aca8301` the
+    0.17.3 sync left out).
+  - Show raises the open window on Hyprland, through `hyprctl`
+    (`2f0a4c0`).
+  - The Catppuccin Frappe and Macchiato, Dracula and Alucard palettes
+    (`a7dc9bd`, `46a5634`), which an upgrade brings once.
+  - A wheel notch scrolls as far as in Chrome (`03d4a5d`, upstream's
+    #1458): 40 points a line on macOS, where it went three times as far,
+    120 on Linux, and Windows' lines-a-notch setting.
+  - Windows' caption buttons fill the header and reach the corner of a
+    maximized window (`56c2665`).
+  - Fallback fonts: variable faces at regular weight (`0044f2a`,
+    `3297554`), faces for Tai Le, Limbu and other scripts (`9ca9061`),
+    Windows' own interface faces first (`015b816`), each script drawn
+    with the face chosen for it (`6be71b2`), and one family name per
+    weight (`4c2a342`).
+
+Already true here, or not applicable:
+
+- `c842fc7f`: the fork's storage test already draws only Settings, offline
+  and without the sample library, so no cover can land in the art cache.
+- `c4c4bbcc`: Done fell out of fastframe-ui's dialog; the fork's own
+  shortcuts dialog keeps it in view (`the_shortcuts_dialog_fits_a_small_window`).
+- `099c07cc`: the fork does not use `notify`.
+- fastframe `630727f`, `f575e04` and `140752e`: the fork's tray already
+  sleeps until its next pass, a macOS menu click already wakes an open
+  window, and its font readers are already private.
+- fastframe features upstream's app never uses: the MPRIS playback rate
+  (`6f5f711`; the fork always plays at normal speed), a tray icon named
+  by file (`8faf28f`), traffic light insets (`a0522d1`, `b70c5be`,
+  `6e12767`), the platform monospace face (`f3bf06e`), a touchpad scale
+  (`1d4fc77`) and fastframe's autoscroll (`e5ca84f`; both keep their
+  own). `2695806`, `ecd4ffd` and `0377bf4` work on crmne's egui-winit and
+  winit forks.
+
+Declined:
+
+- Soloist (`8ca4d512`, `181d405a`, `1b4b5dda`, `cc9e618b`, `c9a4d4bd`).
+  Its quality and normalization preferences have no counterpart: the fork
+  streams the original file and already offers ReplayGain.
+- Spotify: its own playlists after an early sign-in (`c43c3606`),
+  pre-saved albums' countdown (`321295a3`) and the Connect device half of
+  `a8a3a0df`.
+- fastframe-ui (`3647d912`): every control redrawn with fastframe-ui on
+  fastframe 0.19, egui 0.38 from crmne's egui fork and crmne's winit fork.
+  This fork keeps egui 0.36 and winit from crates.io and its own widgets.
+- The rest of fastframe 0.18 and 0.19: fastframe-ui and its looks,
+  including Inter at its display size (`cceded3`), which comes with
+  upstream's new look; colour emoji (`2c7428b`, `07aaebf`);
+  notifications; the egui 0.37 and 0.38 moves; and the self-updater.
+- native-packages and its distribution (`0f70d924`, `d4b2d887`,
+  `97830440`, `6f44a068`, `ac64efc0`, `fbda30df`), Takt (`b79098ee`), the
+  website and its installer (`aa1b4767`, `b6f90f7c`, `51f08e84`) and the
+  release itself (`231797af`).
