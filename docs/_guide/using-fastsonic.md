@@ -14,7 +14,9 @@ playlists in your Library fill the rest, and stand in before anything has
 been played.
 
 Search covers the songs, albums, artists, and playlists indexed by your
-server. Right-click rows and cards to star music, add songs to a playlist, or
+server. All shows up to 50 of each; choose Songs, Artists, Albums or
+Playlists to see more of that kind as you scroll.
+Right-click rows and cards to star music, add songs to a playlist, or
 put a song in the queue. The playlist submenu filters as you type.
 To copy a song's title or artists instead of its link, right-click it and open
 **Copy details**. It offers the song title, the artists, or both as

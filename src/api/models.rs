@@ -8,6 +8,8 @@
 
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::model::SearchFilter;
+
 fn skip_nulls<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
     D: Deserializer<'de>,
@@ -563,6 +565,60 @@ impl SearchResults {
         .iter()
         .all(|empty| *empty)
     }
+
+    /// Where the next page of the kind a search page is filtered to
+    /// starts. All shows the first set of each kind and loads no more.
+    pub fn next_offset(&self, filter: SearchFilter) -> Option<u32> {
+        match filter {
+            SearchFilter::All => None,
+            SearchFilter::Songs => self.tracks.as_ref()?.next_offset(),
+            SearchFilter::Artists => self.artists.as_ref()?.next_offset(),
+            SearchFilter::Albums => self.albums.as_ref()?.next_offset(),
+            SearchFilter::Playlists => self.playlists.as_ref()?.next_offset(),
+        }
+    }
+
+    /// Adds the next page of the kind a search page is filtered to. A
+    /// result already shown is not shown twice.
+    pub fn append(&mut self, filter: SearchFilter, more: SearchResults) {
+        match filter {
+            SearchFilter::All => {}
+            SearchFilter::Songs => append_page(&mut self.tracks, more.tracks, |item| &item.uri),
+            SearchFilter::Artists => {
+                append_page(&mut self.artists, more.artists, |item| &item.uri);
+            }
+            SearchFilter::Albums => append_page(&mut self.albums, more.albums, |item| &item.uri),
+            SearchFilter::Playlists => {
+                append_page(&mut self.playlists, more.playlists, |item| &item.uri);
+            }
+        }
+    }
+}
+
+/// Joins a later page onto the results so far, which start at offset zero.
+/// The joined page's limit is everything read so far, repeats included, so
+/// `next_offset` continues after the later page.
+fn append_page<T>(page: &mut Option<Page<T>>, more: Option<Page<T>>, uri: impl Fn(&T) -> &str) {
+    let (Some(page), Some(more)) = (page.as_mut(), more) else {
+        return;
+    };
+    let read = more
+        .offset
+        .saturating_add(more.limit.max(more.items.len() as u32));
+    let mut seen: std::collections::HashSet<String> =
+        page.items.iter().map(|item| uri(item).to_owned()).collect();
+    let before = page.items.len();
+    page.items.extend(
+        more.items
+            .into_iter()
+            .filter(|item| seen.insert(uri(item).to_owned())),
+    );
+    page.offset = 0;
+    page.limit = read;
+    page.total = more.total.max(page.items.len() as u32);
+    // A page that adds nothing new ends the list, so a server that repeats
+    // itself is not asked for page after page.
+    page.next = more.next.filter(|_| page.items.len() > before);
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
@@ -791,5 +847,53 @@ mod tests {
         let playlists = results.playlists.unwrap();
         assert_eq!(playlists.items.len(), 1);
         assert_eq!(playlists.next_offset(), Some(2));
+    }
+
+    #[test]
+    fn a_further_search_page_continues_after_repeats_and_ends_when_nothing_is_new() {
+        let page = |uris: &[&str], offset: u32, full: bool| SearchResults {
+            artists: Some(Page {
+                items: uris
+                    .iter()
+                    .map(|uri| Artist {
+                        uri: (*uri).into(),
+                        ..Artist::default()
+                    })
+                    .collect(),
+                limit: 2,
+                offset,
+                next: full.then(|| (offset + 2).to_string()),
+                ..Page::default()
+            }),
+            ..SearchResults::default()
+        };
+        let shown = |results: &SearchResults| -> Vec<String> {
+            let artists = &results.artists.as_ref().unwrap().items;
+            artists.iter().map(|artist| artist.uri.clone()).collect()
+        };
+        let mut results = page(&["a", "b"], 0, true);
+        assert_eq!(results.next_offset(SearchFilter::All), None, "All stops");
+        assert_eq!(results.next_offset(SearchFilter::Artists), Some(2));
+        assert_eq!(results.next_offset(SearchFilter::Songs), None);
+
+        // A repeat shows once, and the next page still starts after it.
+        results.append(SearchFilter::Artists, page(&["b", "c"], 2, true));
+        assert_eq!(shown(&results), ["a", "b", "c"]);
+        assert_eq!(results.next_offset(SearchFilter::Artists), Some(4));
+
+        // Another kind's page changes nothing.
+        results.append(SearchFilter::Albums, page(&["d", "e"], 4, true));
+        assert_eq!(shown(&results), ["a", "b", "c"]);
+
+        // A page of nothing new ends the list, even a full one.
+        let mut repeated = results.clone();
+        repeated.append(SearchFilter::Artists, page(&["a", "c"], 4, true));
+        assert_eq!(shown(&repeated), ["a", "b", "c"]);
+        assert_eq!(repeated.next_offset(SearchFilter::Artists), None);
+
+        // So does a page shorter than asked for.
+        results.append(SearchFilter::Artists, page(&["d"], 4, false));
+        assert_eq!(shown(&results), ["a", "b", "c", "d"]);
+        assert_eq!(results.next_offset(SearchFilter::Artists), None);
     }
 }

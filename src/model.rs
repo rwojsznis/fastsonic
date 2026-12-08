@@ -583,6 +583,15 @@ pub struct SearchState {
     pub committed: String,
     pub serial: u64,
     pub results: Loadable<SearchResults>,
+    /// The search whose answer `results` holds. Until the committed one
+    /// answers, the previous query's results stay on screen and no further
+    /// page is asked for.
+    pub results_serial: u64,
+    /// The filter and offset of a further page of results being loaded.
+    pub more: Option<(SearchFilter, u32)>,
+    /// Why a further page failed. No more are asked for until the next
+    /// search.
+    pub more_error: Option<String>,
     pub filter: SearchFilter,
     pub typed_at: Option<Instant>,
     /// Counts runs of typing in the search field. A run ends when the field

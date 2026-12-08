@@ -214,6 +214,14 @@ pub enum ApiRequest {
         query: String,
         serial: u64,
     },
+    /// The next page of the kind a search page is filtered to, from
+    /// `offset`.
+    SearchMore {
+        query: String,
+        filter: crate::model::SearchFilter,
+        offset: u32,
+        serial: u64,
+    },
     /// Search for one kind of thing and report the best match, to play it:
     /// how `fastsonic play-search` plays a song by its name.
     PlaySearch {
@@ -354,6 +362,13 @@ pub enum ApiResponse {
     },
     Search {
         query: String,
+        serial: u64,
+        result: ApiResult<SearchResults>,
+    },
+    SearchMore {
+        query: String,
+        filter: crate::model::SearchFilter,
+        offset: u32,
         serial: u64,
         result: ApiResult<SearchResults>,
     },
@@ -1593,6 +1608,18 @@ async fn handle(
         ApiRequest::Search { query, serial } => ApiResponse::Search {
             result: client.search(&query, 0).await,
             query,
+            serial,
+        },
+        ApiRequest::SearchMore {
+            query,
+            filter,
+            offset,
+            serial,
+        } => ApiResponse::SearchMore {
+            result: client.search_more(&query, filter, offset).await,
+            query,
+            filter,
+            offset,
             serial,
         },
         ApiRequest::PlaySearch {

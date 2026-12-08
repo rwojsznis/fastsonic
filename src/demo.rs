@@ -9330,4 +9330,66 @@ mod tests {
         assert_ne!(fills[0], egui::Color32::WHITE);
         app.backend.shutdown();
     }
+
+    /// A search page filtered to one kind asks for the next page as it
+    /// nears the end of the first, shows it loading at the end, and asks
+    /// for no other meanwhile; All asks for none.
+    #[test]
+    fn a_filtered_search_page_asks_for_more_as_it_nears_the_end() {
+        use crate::backend::ApiRequest;
+        let (ctx, mut app) = accessible_app("search-load-more");
+        app.open(Page::Search);
+        let Loadable::Loaded(results) = &mut app.search.results else {
+            panic!("demo search results");
+        };
+        let songs = results.tracks.as_mut().expect("demo songs");
+        let shown = songs.items.len() as u32;
+        songs.next = Some(shown.to_string());
+        let asks = |app: &mut App| {
+            app.actions.clear();
+            view_frame(&ctx, app, vec![], crate::ui::search::show);
+            let asked = app
+                .actions
+                .iter()
+                .any(|action| matches!(action, Action::LoadMore(Page::Search)));
+            app.actions.clear();
+            asked
+        };
+        let painted = |app: &mut App, text: &str| {
+            let frame = view_frame(&ctx, app, vec![], crate::ui::search::show);
+            frame.iter().any(|(painted, _)| painted.contains(text))
+        };
+
+        assert!(!asks(&mut app), "All shows the first set");
+        app.search.filter = SearchFilter::Songs;
+        assert!(asks(&mut app));
+        app.apply(Action::LoadMore(Page::Search), &ctx);
+        let asked: Vec<_> = app
+            .backend
+            .asked_api()
+            .into_iter()
+            .filter_map(|request| match request {
+                ApiRequest::SearchMore {
+                    query,
+                    filter,
+                    offset,
+                    ..
+                } => Some((query, filter, offset)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asked, [("Bonobo".to_string(), SearchFilter::Songs, shown)]);
+        assert!(painted(&mut app, "Loading…"));
+        assert!(!asks(&mut app), "one page at a time");
+
+        app.search.filter = SearchFilter::All;
+        assert!(!painted(&mut app, "Loading…"), "All is not loading");
+
+        app.search.filter = SearchFilter::Songs;
+        app.search.more = None;
+        app.search.more_error = Some("network error: offline".into());
+        assert!(painted(&mut app, "Couldn't load more results"));
+        assert!(!asks(&mut app), "a failed page is not asked for again");
+        app.backend.shutdown();
+    }
 }

@@ -8,8 +8,8 @@ use egui::Color32;
 
 use crate::api::PlayRequest;
 use crate::api::models::{
-    Album, Artist, ArtistRef, Image, PlayableItem, Playlist, Queue, Starred, Track, User,
-    pick_image,
+    Album, Artist, ArtistRef, Image, PlayableItem, Playlist, Queue, SearchResults, Starred, Track,
+    User, pick_image,
 };
 use crate::api::subsonic::ServerHeaders;
 use crate::api::subsonic::convert::{self, COLLECTION_URI, Kind};
@@ -1943,6 +1943,8 @@ impl App {
         self.search.committed.clear();
         self.search.committed_run = None;
         self.search.typed_entry = None;
+        self.search.more = None;
+        self.search.more_error = None;
         self.table_rows.clear();
         self.page_used.clear();
         self.track_used.clear();
@@ -3958,8 +3960,37 @@ impl App {
                     });
                 }
             }
+            Page::Search => self.load_more_search(),
             _ => {}
         }
+    }
+
+    /// The next page of the kind the search page is filtered to, when one
+    /// may be asked for: the committed search has answered, no page is on
+    /// its way and none has failed. All shows the first set only.
+    pub(crate) fn can_load_more_search(&self) -> Option<(SearchFilter, u32)> {
+        let search = &self.search;
+        if search.more.is_some()
+            || search.more_error.is_some()
+            || search.results_serial != search.serial
+        {
+            return None;
+        }
+        let offset = search.results.get()?.next_offset(search.filter)?;
+        Some((search.filter, offset))
+    }
+
+    fn load_more_search(&mut self) {
+        let Some((filter, offset)) = self.can_load_more_search() else {
+            return;
+        };
+        self.search.more = Some((filter, offset));
+        self.backend.api(ApiRequest::SearchMore {
+            query: self.search.committed.clone(),
+            filter,
+            offset,
+            serial: self.search.serial,
+        });
     }
 
     fn reload(&mut self, page: Page) {
@@ -4164,6 +4195,8 @@ impl App {
         if query.is_empty() {
             self.search.results = Loadable::NotLoaded;
             self.search.committed.clear();
+            self.search.more = None;
+            self.search.more_error = None;
             return;
         }
         if query == self.search.committed && !self.search.results.needs_load() {
@@ -4172,6 +4205,10 @@ impl App {
         self.search.serial += 1;
         self.search.committed = query.clone();
         self.search.committed_run = None;
+        // A page still loading for the previous query is ignored when it
+        // answers.
+        self.search.more = None;
+        self.search.more_error = None;
         if self.search.results.get().is_none() {
             self.search.results = Loadable::Loading;
         }
@@ -4775,18 +4812,37 @@ impl App {
                     return;
                 }
                 if let Ok(results) = &result {
-                    let mut flags =
-                        starred_flags(results.tracks.iter().flat_map(|page| page.items.iter()));
-                    flags.extend(starred_flags(
-                        results.albums.iter().flat_map(|page| page.items.iter()),
-                    ));
-                    flags.extend(starred_flags(
-                        results.artists.iter().flat_map(|page| page.items.iter()),
-                    ));
-                    self.note_saved(flags);
+                    self.note_saved(search_starred_flags(results));
                     self.remember_search(&query);
+                    self.search.results_serial = serial;
                 }
                 self.search.results.refresh(result);
+            }
+            ApiResponse::SearchMore {
+                query,
+                filter,
+                offset,
+                serial,
+                result,
+            } => {
+                if serial != self.search.serial
+                    || query != self.search.committed
+                    || self.search.more != Some((filter, offset))
+                {
+                    return;
+                }
+                self.search.more = None;
+                match result {
+                    Ok(more) => {
+                        self.note_saved(search_starred_flags(&more));
+                        if let Some(results) = self.search.results.get_mut()
+                            && results.next_offset(filter) == Some(offset)
+                        {
+                            results.append(filter, more);
+                        }
+                    }
+                    Err(error) => self.search.more_error = Some(error.to_string()),
+                }
             }
             ApiResponse::PlaySearch {
                 query,
@@ -7857,6 +7913,18 @@ fn starred_flags<'a, T: Starred + 'a>(
         .collect()
 }
 
+/// The stars a search answer carries, for its songs, albums and artists.
+fn search_starred_flags(results: &SearchResults) -> Vec<(String, bool)> {
+    let mut flags = starred_flags(results.tracks.iter().flat_map(|page| page.items.iter()));
+    flags.extend(starred_flags(
+        results.albums.iter().flat_map(|page| page.items.iter()),
+    ));
+    flags.extend(starred_flags(
+        results.artists.iter().flat_map(|page| page.items.iter()),
+    ));
+    flags
+}
+
 fn local_load(request: &PlayRequest, shuffle: bool) -> LoadSpec {
     let single_song = request.context_uri.is_none()
         && request.uris.len() == 1
@@ -10872,6 +10940,177 @@ mod tests {
         answer_search(&mut app, "beatles", serial);
         typed_search(&mut app, "beat");
         assert_eq!(app.settings.search_history, ["beat", "beatles"]);
+        app.backend.shutdown();
+    }
+
+    /// A page of songs as `search3` answers one: full means there may be
+    /// more.
+    fn song_page(ids: &[&str], offset: u32, limit: u32) -> SearchResults {
+        let items: Vec<Track> = ids
+            .iter()
+            .map(|id| Track {
+                uri: format!("sonic:track:{id}"),
+                starred: Some(*id == "starred"),
+                ..Track::default()
+            })
+            .collect();
+        SearchResults {
+            tracks: Some(convert::page(items, offset, limit)),
+            ..SearchResults::default()
+        }
+    }
+
+    fn shown_songs(app: &App) -> Vec<String> {
+        let songs = app.search.results.get().and_then(|r| r.tracks.as_ref());
+        songs
+            .map(|page| page.items.iter().map(|song| song.uri.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    fn further_pages(app: &App) -> Vec<(String, SearchFilter, u32)> {
+        app.backend
+            .asked_api()
+            .into_iter()
+            .filter_map(|request| match request {
+                ApiRequest::SearchMore {
+                    query,
+                    filter,
+                    offset,
+                    ..
+                } => Some((query, filter, offset)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `search3` answers a search at most `SEARCH_LIMIT` of each kind; a
+    /// page filtered to one kind asks for the next from where it ends.
+    #[test]
+    fn a_filtered_search_loads_more_of_its_kind_as_it_scrolls() {
+        let mut app = headless_app();
+        let more = |app: &mut App, serial, query: &str, offset, result| {
+            app.handle_api(ApiResponse::SearchMore {
+                query: query.into(),
+                filter: SearchFilter::Songs,
+                offset,
+                serial,
+                result,
+            });
+        };
+        app.run_search("air".into());
+        let serial = app.search.serial;
+        app.search.filter = SearchFilter::Songs;
+        app.load_more(Page::Search);
+        assert!(
+            further_pages(&app).is_empty(),
+            "the search has not answered"
+        );
+
+        app.handle_api(ApiResponse::Search {
+            query: "air".into(),
+            serial,
+            result: Ok(song_page(&["a", "b", "c"], 0, 3)),
+        });
+        app.search.filter = SearchFilter::All;
+        app.load_more(Page::Search);
+        assert!(further_pages(&app).is_empty(), "All shows the first set");
+
+        app.search.filter = SearchFilter::Songs;
+        app.load_more(Page::Search);
+        app.load_more(Page::Search);
+        assert_eq!(
+            further_pages(&app),
+            [("air".to_string(), SearchFilter::Songs, 3)],
+            "one page at a time"
+        );
+
+        // An answer for another query, an older search or another offset
+        // is not added, and the page asked for is still on its way.
+        more(&mut app, serial, "aire", 3, Ok(song_page(&["x"], 3, 3)));
+        more(&mut app, serial - 1, "air", 3, Ok(song_page(&["x"], 3, 3)));
+        more(&mut app, serial, "air", 6, Ok(song_page(&["x"], 6, 3)));
+        assert_eq!(app.search.more, Some((SearchFilter::Songs, 3)));
+        assert_eq!(shown_songs(&app).len(), 3);
+
+        // A repeated song shows once, and the next page starts after it.
+        let page = song_page(&["c", "d", "starred"], 3, 3);
+        more(&mut app, serial, "air", 3, Ok(page));
+        assert_eq!(
+            shown_songs(&app),
+            [
+                "sonic:track:a",
+                "sonic:track:b",
+                "sonic:track:c",
+                "sonic:track:d",
+                "sonic:track:starred"
+            ]
+        );
+        assert_eq!(app.is_saved("sonic:track:starred"), Some(true));
+        app.load_more(Page::Search);
+        assert_eq!(
+            further_pages(&app),
+            [("air".to_string(), SearchFilter::Songs, 6)]
+        );
+
+        // A failed page stops the list until the next search.
+        more(
+            &mut app,
+            serial,
+            "air",
+            6,
+            Err(crate::api::ApiError::Network("offline".into())),
+        );
+        assert!(app.search.more_error.is_some());
+        app.load_more(Page::Search);
+        assert!(further_pages(&app).is_empty(), "an error stops it");
+        assert_eq!(shown_songs(&app).len(), 5, "what was shown stays");
+
+        // A newer query ignores a page still loading for the old one.
+        app.run_search("bjork".into());
+        let serial = app.search.serial;
+        assert_eq!(app.search.more_error, None);
+        app.handle_api(ApiResponse::Search {
+            query: "bjork".into(),
+            serial,
+            result: Ok(song_page(&["e", "f"], 0, 2)),
+        });
+        app.load_more(Page::Search);
+        assert_eq!(
+            further_pages(&app),
+            [("bjork".to_string(), SearchFilter::Songs, 2)]
+        );
+        app.run_search("cocteau".into());
+        more(
+            &mut app,
+            serial,
+            "bjork",
+            2,
+            Ok(song_page(&["g", "h"], 2, 2)),
+        );
+        assert_eq!(shown_songs(&app), ["sonic:track:e", "sonic:track:f"]);
+        assert_eq!(app.search.more, None);
+        app.load_more(Page::Search);
+        assert!(
+            further_pages(&app).is_empty(),
+            "the newer query has not answered"
+        );
+
+        // A page shorter than asked for ends the list.
+        let serial = app.search.serial;
+        app.handle_api(ApiResponse::Search {
+            query: "cocteau".into(),
+            serial,
+            result: Ok(song_page(&["i", "j"], 0, 2)),
+        });
+        app.load_more(Page::Search);
+        more(&mut app, serial, "cocteau", 2, Ok(song_page(&["k"], 2, 2)));
+        assert_eq!(shown_songs(&app).len(), 3);
+        app.load_more(Page::Search);
+        assert_eq!(
+            further_pages(&app),
+            [("cocteau".to_string(), SearchFilter::Songs, 2)]
+        );
+        assert_eq!(app.can_load_more_search(), None);
         app.backend.shutdown();
     }
 

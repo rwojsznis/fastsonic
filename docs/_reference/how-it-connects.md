@@ -97,6 +97,17 @@ any that arrive, so a read from before the edit cannot undo it on screen;
 HTTP byte ranges remain available for seeking and the in-process decoder sees
 the library's real format.
 
+A search sends `search3` for up to 50 songs, 50 albums and 50 artists, and
+`getPlaylists`, whose playlists are matched against the query by name and
+comment on this computer, since `search3` has no playlists. All shows that
+first set. A search page filtered to Songs, Artists or Albums sends `search3`
+again as it scrolls near the end, for the next 50 of that kind alone from
+`songOffset`, `artistOffset` or `albumOffset`; filtered to Playlists, it reads
+`getPlaylists` again for the next 50 matches. It asks only once the search has
+answered, one page at a time, and stops at an error, a page shorter than 50,
+or a page that adds nothing new. A result the server repeats shows once, and a
+page still loading when a newer query starts is ignored when it answers.
+
 While the **Listening activity** panel is open in the main window, and only
 then, Fastsonic sends `getNowPlaying` when the panel opens and again 15
 seconds after each answer, never with one still on its way. The answer lists

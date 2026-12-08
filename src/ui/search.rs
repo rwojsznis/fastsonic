@@ -69,6 +69,36 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             }
         }
     }
+    more_results(app, ui);
+}
+
+/// A page filtered to one kind shows more of it as it scrolls, as the
+/// library lists do; All shows the first set only.
+fn more_results(app: &mut App, ui: &mut egui::Ui) {
+    let filter = app.search.filter;
+    if filter == SearchFilter::All {
+        return;
+    }
+    let palette = app.palette;
+    if app
+        .search
+        .more
+        .is_some_and(|(loading, _)| loading == filter)
+    {
+        ui.add_space(8.0);
+        widgets::loading_row(ui, &palette);
+    }
+    if let Some(error) = app.search.more_error.clone() {
+        ui.add_space(8.0);
+        widgets::error_row(
+            ui,
+            app,
+            &format!("Couldn't load more results: {error}"),
+            None,
+        );
+    }
+    let can_load = app.can_load_more_search().is_some();
+    widgets::load_more_when_near_end(ui, app, Page::Search, can_load);
 }
 
 fn recent(app: &mut App, ui: &mut egui::Ui) {

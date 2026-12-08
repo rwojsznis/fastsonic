@@ -730,10 +730,46 @@ impl SubsonicClient {
             return Ok(SearchResults::default());
         }
         let results = self.search3(query, limit, offset).await?;
-        // Subsonic's search3 endpoint has no playlist result bucket. Fetch
-        // the complete playlist list and apply the same query locally.
+        let playlists = self.playlists_matching(query).await?;
+        Ok(convert::search_results(&results, playlists, offset, limit))
+    }
+
+    /// `ApiRequest::SearchMore`: the page of the kind a search page is
+    /// filtered to that starts at `offset`. Songs, albums and artists are
+    /// `search3` asked for that kind alone; playlists are matched again
+    /// among the ones `getPlaylists` lists. Only that kind's page holds
+    /// anything.
+    pub async fn search_more(
+        &self,
+        query: &str,
+        filter: crate::model::SearchFilter,
+        offset: u32,
+    ) -> Result<SearchResults> {
+        use crate::model::SearchFilter;
+        let limit = self.search_limit();
+        if query.trim().is_empty() || filter == SearchFilter::All {
+            return Ok(SearchResults::default());
+        }
+        let (results, playlists) = if filter == SearchFilter::Playlists {
+            (
+                SearchResult3::default(),
+                self.playlists_matching(query).await?,
+            )
+        } else {
+            let params = search3_one_kind(query, filter, limit, offset);
+            (
+                self.get("search3", "searchResult3", &params).await?,
+                Vec::new(),
+            )
+        };
+        Ok(convert::search_results(&results, playlists, offset, limit))
+    }
+
+    /// Subsonic's `search3` has no playlist result bucket, so the complete
+    /// playlist list is fetched and the same query applied locally.
+    async fn playlists_matching(&self, query: &str) -> Result<Vec<super::types::Playlist>> {
         let query_lower = query.to_lowercase();
-        let playlists = self
+        Ok(self
             .get_playlists()
             .await?
             .into_iter()
@@ -744,8 +780,7 @@ impl SubsonicClient {
                         .as_deref()
                         .is_some_and(|comment| comment.to_lowercase().contains(&query_lower))
             })
-            .collect();
-        Ok(convert::search_results(&results, playlists, offset, limit))
+            .collect())
     }
 
     /// `ApiRequest::PlaySearch`: the URI of the best match of one kind, or
@@ -1094,6 +1129,32 @@ fn newest_first(songs: &[Child]) -> Vec<SavedTrack> {
 /// was typed.
 const MATCH_CANDIDATES: u32 = 20;
 
+/// `search3` asked for `count` of the kind `filter` shows from `offset`.
+/// The other two kinds are asked for none, since a count left out means
+/// the server's default of 20.
+fn search3_one_kind(
+    query: &str,
+    filter: crate::model::SearchFilter,
+    count: u32,
+    offset: u32,
+) -> Vec<(&'static str, String)> {
+    use crate::model::SearchFilter;
+    let mut params = vec![param("query", query)];
+    for (kind, count_name, offset_name) in [
+        (SearchFilter::Artists, "artistCount", "artistOffset"),
+        (SearchFilter::Albums, "albumCount", "albumOffset"),
+        (SearchFilter::Songs, "songCount", "songOffset"),
+    ] {
+        if kind == filter {
+            params.push(param(count_name, count));
+            params.push(param(offset_name, offset));
+        } else {
+            params.push(param(count_name, 0));
+        }
+    }
+    params
+}
+
 /// The result named exactly `query`, ignoring case, or else the first.
 fn best_named<'a, T>(items: &'a [T], name: impl Fn(&T) -> &str, query: &str) -> Option<&'a T> {
     let query = query.to_lowercase();
@@ -1157,6 +1218,47 @@ mod tests {
         assert_eq!(best("runn"), Some("Running late"));
         assert_eq!(best("mix"), Some("Old running mix"));
         assert_eq!(best("jazz"), None, "a playlist must hold the words");
+    }
+
+    #[test]
+    fn a_further_search_page_asks_search3_for_one_kind_from_its_offset() {
+        use crate::model::SearchFilter;
+        let asked = |filter| {
+            search3_one_kind("air", filter, 50, 100)
+                .into_iter()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            asked(SearchFilter::Songs),
+            [
+                "query=air",
+                "artistCount=0",
+                "albumCount=0",
+                "songCount=50",
+                "songOffset=100"
+            ]
+        );
+        assert_eq!(
+            asked(SearchFilter::Artists),
+            [
+                "query=air",
+                "artistCount=50",
+                "artistOffset=100",
+                "albumCount=0",
+                "songCount=0"
+            ]
+        );
+        assert_eq!(
+            asked(SearchFilter::Albums),
+            [
+                "query=air",
+                "artistCount=0",
+                "albumCount=50",
+                "albumOffset=100",
+                "songCount=0"
+            ]
+        );
     }
 
     #[test]
