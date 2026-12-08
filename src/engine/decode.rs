@@ -30,6 +30,7 @@ use crate::resample::Resampler;
 use super::cache::{Cache, CachedSource};
 use super::output::CHANNELS;
 use super::source::{Http, HttpSource, Stats};
+use super::state::Format;
 
 /// How much of one packet a warm-up or a padding trim may take before the
 /// sums behind it are not to be believed. No encoder's warm-up is a second
@@ -79,6 +80,9 @@ pub(crate) struct Decoder {
     /// The rate the file decodes at, known once a packet has been decoded.
     source_rate: u32,
     resampler: Option<Resampler>,
+    /// What the server said about the file, kept only when the stream is
+    /// that file.
+    described: Described,
     stats: Arc<Stats>,
     /// Scratch, kept across packets so a track decodes without allocating.
     raw: Vec<f32>,
@@ -106,8 +110,21 @@ pub(crate) struct Stream {
     /// and still checks for itself.
     pub(crate) suffix: Option<String>,
     pub(crate) mime: Option<String>,
+    /// The file's bitrate in kbps and its bits per sample, as the server
+    /// read them from the file it keeps.
+    pub(crate) kbps: Option<u32>,
+    pub(crate) bit_depth: Option<u32>,
     /// Where bytes read from the server are kept, if the cache is on.
     pub(crate) cache: Option<Arc<Cache>>,
+}
+
+/// What the server said about a file that its decoder cannot tell: the
+/// bitrate, which symphonia's codec parameters do not carry, and a bit
+/// depth that a container may not state.
+#[derive(Clone, Copy, Debug, Default)]
+struct Described {
+    kbps: Option<u32>,
+    bit_depth: Option<u32>,
 }
 
 /// An error that is the connection failing under the stream rather than
@@ -173,6 +190,18 @@ impl Decoder {
                     .context("unable to open the audio stream")?,
             ),
         };
+        // The server's numbers are about the file it keeps, and describe
+        // this stream only when the stream is that file, which its length
+        // says. A server that transcodes on its own sends something of
+        // another length, or of none.
+        let described = if stream.size.is_some() && source.byte_len() == stream.size {
+            Described {
+                kbps: stream.kbps,
+                bit_depth: stream.bit_depth,
+            }
+        } else {
+            Described::default()
+        };
         let stream_source = MediaSourceStream::new(source, MediaSourceStreamOptions::default());
 
         let mut hint = Hint::new();
@@ -217,6 +246,7 @@ impl Decoder {
             out_rate,
             source_rate: 0,
             resampler: None,
+            described,
             stats,
             raw: Vec::new(),
             stereo: Vec::new(),
@@ -227,6 +257,30 @@ impl Decoder {
     /// The name of the codec being decoded, for the log.
     pub(crate) fn codec(&self) -> &'static str {
         self.decoder.codec_info().short_name
+    }
+
+    /// What is being decoded, for the song `uri`: the codec and the rate as
+    /// the decoder has them, the bit depth from the file's header or else
+    /// the server, and the bitrate from the server.
+    pub(crate) fn format(&self, uri: &str) -> Format {
+        let params = self.decoder.codec_params();
+        let sample_rate = Some(self.source_rate)
+            .filter(|rate| *rate != 0)
+            .or(params.sample_rate);
+        let mut format = Format {
+            uri: uri.to_owned(),
+            codec: self.codec(),
+            sample_rate,
+            bit_depth: None,
+            kbps: self.described.kbps,
+            output_rate: sample_rate
+                .filter(|rate| *rate != self.out_rate)
+                .map(|_| self.out_rate),
+        };
+        if format.lossless() {
+            format.bit_depth = params.bits_per_sample.or(self.described.bit_depth);
+        }
+        format
     }
 
     /// How many HTTP requests this track has cost so far.
@@ -767,15 +821,15 @@ mod tests {
 }
 
 #[cfg(test)]
-mod stall_tests {
+pub(crate) mod stall_tests {
     use super::*;
 
     use crate::engine::source::tests::{Server, Silence, http};
 
     const RATE: u32 = 44_100;
 
-    /// Stereo 16-bit PCM in a WAV, `frames` long.
-    fn wav(frames: usize) -> Vec<u8> {
+    /// Stereo 16-bit PCM in a WAV at `rate`, `frames` long.
+    pub(crate) fn wav(frames: usize, rate: u32) -> Vec<u8> {
         let data = (frames * 4) as u32;
         let mut file = Vec::with_capacity(44 + data as usize);
         file.extend_from_slice(b"RIFF");
@@ -784,8 +838,8 @@ mod stall_tests {
         file.extend_from_slice(&16_u32.to_le_bytes());
         file.extend_from_slice(&1_u16.to_le_bytes());
         file.extend_from_slice(&2_u16.to_le_bytes());
-        file.extend_from_slice(&RATE.to_le_bytes());
-        file.extend_from_slice(&(RATE * 4).to_le_bytes());
+        file.extend_from_slice(&rate.to_le_bytes());
+        file.extend_from_slice(&(rate * 4).to_le_bytes());
         file.extend_from_slice(&4_u16.to_le_bytes());
         file.extend_from_slice(&16_u16.to_le_bytes());
         file.extend_from_slice(b"data");
@@ -805,6 +859,8 @@ mod stall_tests {
             size: Some(size as u64),
             suffix: Some("wav".into()),
             mime: None,
+            kbps: None,
+            bit_depth: None,
             cache: None,
         }
     }
@@ -815,7 +871,7 @@ mod stall_tests {
     #[test]
     fn a_song_whose_audio_stops_arriving_opens_again_where_it_got_to() {
         let frames = 2 * RATE as usize;
-        let file = wav(frames);
+        let file = wav(frames, RATE);
         // The third request: symphonia reads the head, then the tail for
         // metadata, and then plays from the start.
         let server = Server::new(
@@ -866,11 +922,81 @@ mod stall_tests {
             size: None,
             suffix: None,
             mime: None,
+            kbps: None,
+            bit_depth: None,
             cache: None,
         };
         let error = Decoder::open(http(), stream, RATE)
             .err()
             .expect("nothing to play");
         assert!(!stalled(&error), "{error:#}");
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod format_tests {
+    use super::*;
+
+    use super::stall_tests::wav;
+    use crate::engine::source::tests::{Server, Silence, http};
+
+    /// A tenth of a second of WAV at `rate`, served whole and opened for
+    /// an output at `out_rate`. The server calls it 1411 kbps and says it
+    /// is `size` bytes long, or as long as it is.
+    pub(crate) fn served(rate: u32, out_rate: u32, size: Option<u64>) -> Decoder {
+        let file = wav(rate as usize / 10, rate);
+        let server = Server::new(file.clone(), Silence::Never);
+        let stream = Stream {
+            url: server.url.clone(),
+            id: "1".into(),
+            size: Some(size.unwrap_or(file.len() as u64)),
+            suffix: Some("wav".into()),
+            mime: None,
+            kbps: Some(1_411),
+            bit_depth: Some(24),
+            cache: None,
+        };
+        Decoder::open(http(), stream, out_rate).expect("a WAV opens")
+    }
+
+    /// The codec, the rate and the bit depth are the file's own, from its
+    /// header rather than the server, which says 24 bits for this 16-bit
+    /// file. The server's bitrate is the stream's only while the stream
+    /// is the file the server described.
+    #[test]
+    fn the_format_is_what_the_decoder_has() {
+        let format = served(44_100, 44_100, None).format("sonic:track:1");
+        assert_eq!(
+            format,
+            Format {
+                uri: "sonic:track:1".into(),
+                codec: "pcm_s16le",
+                sample_rate: Some(44_100),
+                bit_depth: Some(16),
+                kbps: Some(1_411),
+                output_rate: None,
+            }
+        );
+        assert_eq!(format.label(), "PCM 16/44.1");
+
+        // A stream of another length than the file is something the server
+        // made of it, and the file's bitrate is not its own.
+        let transcoded = served(44_100, 44_100, Some(1)).format("sonic:track:1");
+        assert_eq!(transcoded.kbps, None);
+        assert_eq!(transcoded.bit_depth, Some(16));
+    }
+
+    /// A device at another rate shows as the output, until it is the
+    /// song's own rate again.
+    #[test]
+    fn a_resampled_song_names_the_output_rate() {
+        let mut decoder = served(44_100, 48_000, None);
+        assert_eq!(decoder.format("sonic:track:1").output_rate, Some(48_000));
+        while decoder.next().expect("it decodes").is_some() {}
+        let format = decoder.format("sonic:track:1");
+        assert_eq!(format.sample_rate, Some(44_100), "the decoded rate");
+        assert_eq!(format.output_rate, Some(48_000));
+        decoder.set_out_rate(44_100);
+        assert_eq!(decoder.format("sonic:track:1").output_rate, None);
     }
 }

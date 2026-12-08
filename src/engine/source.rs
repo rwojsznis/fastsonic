@@ -404,6 +404,8 @@ pub(crate) mod tests {
         /// Every answer arrives a little at a time, with pauses shorter
         /// than [`STALL`] between: a slow network.
         Trickle,
+        /// Every answer arrives whole: a network that works.
+        Never,
     }
 
     /// Enough of a music server for a stream to be cut off: byte ranges,

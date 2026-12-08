@@ -13,7 +13,8 @@ Linux, macOS, and Windows.
 - Browses and searches your server's songs, albums, artists, starred music,
   and playlists; creates and edits playlists.
 - Streams the original file and decodes FLAC, MP3, AAC/ALAC in MP4, Vorbis,
-  Opus, WAV, AIFF, and PCM-family formats locally.
+  Opus, WAV, AIFF, and PCM-family formats locally, naming the playing song's
+  format in the player bar.
 - Plays albums and playlists gaplessly, with an engine-owned queue, shuffle,
   repeat, seeking, ReplayGain, equalizer, and an on-disk audio cache.
 - Restores the last song, position, context, and queued songs after restart.

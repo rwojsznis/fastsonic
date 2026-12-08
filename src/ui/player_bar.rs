@@ -3,7 +3,7 @@
 use egui::{Align, Color32, Frame, Layout, Margin, Rect, Sense, UiBuilder, Vec2, pos2, vec2};
 
 use crate::app::{App, NowPlaying};
-use crate::engine::RepeatMode;
+use crate::engine::{Format, RepeatMode};
 use crate::model::{Action, DragTrack, Page};
 use crate::theme::{self, Icon};
 use crate::util;
@@ -1006,31 +1006,100 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
     {
         app.actions.push(Action::ToggleLyricsPanel);
     }
-    listeners_button(app, ui, transport_right);
+    if listeners_button(app, ui, transport_right) {
+        format_badge(app, ui, now, transport_right);
+    }
 }
 
-/// Listening activity, the first button to go in a narrow window, so it
-/// never crowds the transport.
-fn listeners_button(app: &mut App, ui: &mut egui::Ui, transport_right: f32) {
+/// Listening activity, the first button to go in a narrow window after the
+/// format badge, so it never crowds the transport. Whether it is shown.
+fn listeners_button(app: &mut App, ui: &mut egui::Ui, transport_right: f32) -> bool {
     let palette = app.palette;
     let left = ui.min_rect().left() - ui.spacing().item_spacing.x - (18.0 + theme::ICON_BUTTON_PAD);
-    if left - transport_right >= TRANSPORT_GAP
-        && theme::icon_button(
-            ui,
-            Icon::Users,
-            18.0,
-            if app.show_listeners_panel {
-                palette.accent
-            } else {
-                palette.secondary
-            },
-            palette.text,
-            crate::ui::listeners::TITLE,
-        )
-        .clicked()
+    if left - transport_right < TRANSPORT_GAP {
+        return false;
+    }
+    if theme::icon_button(
+        ui,
+        Icon::Users,
+        18.0,
+        if app.show_listeners_panel {
+            palette.accent
+        } else {
+            palette.secondary
+        },
+        palette.text,
+        crate::ui::listeners::TITLE,
+    )
+    .clicked()
     {
         app.actions.push(Action::ToggleListenersPanel);
     }
+    true
+}
+
+/// The format the engine decodes the song loaded here from, outlined in
+/// the accent colour when it is lossless. It is the first thing on the
+/// right to give way in a narrow window.
+fn format_badge(app: &App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_right: f32) {
+    let Some(format) = app
+        .local
+        .format
+        .as_ref()
+        .filter(|format| now.is_some_and(|now| now.uri == format.uri))
+    else {
+        return;
+    };
+    let palette = app.palette;
+    let colour = if format.lossless() {
+        palette.accent
+    } else {
+        palette.secondary
+    };
+    let label = format.label();
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.clone(), theme::semibold(12.0), colour);
+    let padding = vec2(6.0, 2.0);
+    let size = galley.size() + padding * 2.0;
+    let left = ui.min_rect().left() - ui.spacing().item_spacing.x - size.x;
+    if left - transport_right < TRANSPORT_GAP {
+        return;
+    }
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    let painter = ui.painter();
+    painter.rect_stroke(
+        rect,
+        4.0,
+        egui::Stroke::new(1.0, colour),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(rect.min + padding, galley, colour);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &label));
+    response.on_hover_text(format_detail(format));
+}
+
+/// What the badge's tooltip lists, leaving out what the engine does not
+/// know.
+fn format_detail(format: &Format) -> String {
+    let mut lines = vec![if format.lossless() {
+        format!("Format: {} (lossless)", format.codec_name())
+    } else {
+        format!("Format: {}", format.codec_name())
+    }];
+    if let Some(bits) = format.bit_depth {
+        lines.push(format!("Bit depth: {bits}-bit"));
+    }
+    if let Some(rate) = format.sample_rate {
+        lines.push(format!("Sample rate: {} kHz", Format::khz(rate)));
+    }
+    if let Some(kbps) = format.kbps {
+        lines.push(format!("Bitrate: {kbps} kbps"));
+    }
+    if let Some(rate) = format.output_rate {
+        lines.push(format!("Output: {} kHz", Format::khz(rate)));
+    }
+    lines.join("\n")
 }
 
 #[cfg(test)]
@@ -1220,5 +1289,29 @@ mod player_bar_tint_tests {
     fn the_full_screen_button_goes_when_the_bar_is_tight() {
         assert!(full_screen_button_fits(320.0));
         assert!(!full_screen_button_fits(200.0));
+    }
+
+    /// The badge's tooltip lists what is known and leaves out the rest.
+    #[test]
+    fn the_format_tooltip_leaves_out_what_is_not_known() {
+        let flac = Format {
+            uri: "sonic:track:a".into(),
+            codec: "flac",
+            sample_rate: Some(96_000),
+            bit_depth: Some(24),
+            kbps: Some(2_950),
+            output_rate: Some(48_000),
+        };
+        assert_eq!(
+            format_detail(&flac),
+            "Format: FLAC (lossless)\nBit depth: 24-bit\nSample rate: 96 kHz\n\
+             Bitrate: 2950 kbps\nOutput: 48 kHz"
+        );
+        let opus = Format {
+            codec: "opus",
+            sample_rate: Some(48_000),
+            ..Format::default()
+        };
+        assert_eq!(format_detail(&opus), "Format: Opus\nSample rate: 48 kHz");
     }
 }

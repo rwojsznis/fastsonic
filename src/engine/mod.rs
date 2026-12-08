@@ -62,8 +62,8 @@ use crate::api::subsonic::SubsonicClient;
 pub use cache::{Cache, CacheStats};
 pub use queue::{QueueRow, QueueSnapshot};
 pub use state::{
-    EngineEvent, Interrupted, LoadSpec, LocalState, LocalTrack, Notify, Playback, PlayerCommand,
-    RepeatMode,
+    EngineEvent, Format, Interrupted, LoadSpec, LocalState, LocalTrack, Notify, Playback,
+    PlayerCommand, RepeatMode,
 };
 
 /// How long a stream may go without a byte, waiting for the server to

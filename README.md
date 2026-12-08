@@ -27,8 +27,8 @@ Apple developer account running.
   **By You** narrows the playlists to the ones your account owns. Show the
   Library as a list or as a responsive grid of cover cards.
 - In-process playback of the formats in your library, including FLAC, MP3,
-  AAC/ALAC, Vorbis, Opus, WAV, and AIFF; gapless transitions and byte-range
-  seeking.
+  AAC/ALAC, Vorbis, Opus, WAV, and AIFF, with the playing song's format named
+  in the player bar; gapless transitions and byte-range seeking.
 - Radio pages for a song, album, artist or playlist: the songs your server
   picks to go with it, which it finds through Last.fm or another agent.
   **Play** plays the songs on the page, **Refresh** asks for a new mix, and

@@ -92,6 +92,65 @@ impl LocalTrack {
     }
 }
 
+/// What the engine decodes for the song being heard, as the player bar's
+/// badge draws it. Anything but the codec may be unknown, and is then left
+/// out rather than guessed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Format {
+    /// The song this describes, so a format is never drawn under another.
+    pub uri: String,
+    /// The codec as the decoder names it: `flac`, `mp3`, `opus`, `pcm_s16le`.
+    pub codec: &'static str,
+    /// The rate the song decodes at, in Hz.
+    pub sample_rate: Option<u32>,
+    /// Bits per sample, for a lossless codec only.
+    pub bit_depth: Option<u32>,
+    /// The file's bitrate as the server gives it, once the stream is known
+    /// to be that file.
+    pub kbps: Option<u32>,
+    /// The rate the song is resampled to for the device, when it differs.
+    pub output_rate: Option<u32>,
+}
+
+impl Format {
+    pub fn lossless(&self) -> bool {
+        matches!(self.codec, "flac" | "alac")
+            || (self.codec.starts_with("pcm_") && !matches!(self.codec, "pcm_alaw" | "pcm_mulaw"))
+    }
+
+    pub fn codec_name(&self) -> String {
+        match self.codec {
+            "vorbis" => "Vorbis".into(),
+            "opus" => "Opus".into(),
+            pcm if pcm.starts_with("pcm_") => "PCM".into(),
+            adpcm if adpcm.starts_with("adpcm_") => "ADPCM".into(),
+            other => other.to_ascii_uppercase(),
+        }
+    }
+
+    /// `FLAC 24/44.1` for lossless, `MP3 320` for lossy, and the codec with
+    /// what is known of it otherwise.
+    pub fn label(&self) -> String {
+        let codec = self.codec_name();
+        let khz = self.sample_rate.map(Self::khz);
+        match (self.lossless(), self.bit_depth, khz, self.kbps) {
+            (true, Some(bits), Some(khz), _) => format!("{codec} {bits}/{khz}"),
+            (false, _, _, Some(kbps)) => format!("{codec} {kbps}"),
+            (_, _, Some(khz), _) => format!("{codec} {khz}"),
+            _ => codec,
+        }
+    }
+
+    /// A rate in kHz as people write it: `44.1`, `48`.
+    pub fn khz(hz: u32) -> String {
+        let khz = format!("{:.1}", f64::from(hz) / 1000.0);
+        match khz.strip_suffix(".0") {
+            Some(whole) => whole.to_owned(),
+            None => khz,
+        }
+    }
+}
+
 /// The snapshot pushed to the interface whenever something changed.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LocalState {
@@ -111,6 +170,9 @@ pub struct LocalState {
     /// Counts every start of a track, a replay of the same one included,
     /// so a song played twice in a row is told apart from one play of it.
     pub track_sequence: u64,
+    /// The format of the song being heard, once it has opened. A song
+    /// joined behind it for a gapless join has none here until it is heard.
+    pub format: Option<Format>,
 }
 
 /// What playback was doing when its engine was replaced, so the next one
@@ -444,6 +506,71 @@ mod tests {
     #[test]
     fn an_empty_queue_carries_nothing() {
         assert!(carry_over(&LocalState::default(), &QueueSnapshot::default()).is_none());
+    }
+
+    fn format(codec: &'static str) -> Format {
+        Format {
+            uri: "sonic:track:a".into(),
+            codec,
+            sample_rate: Some(44_100),
+            ..Format::default()
+        }
+    }
+
+    /// Lossless shows its bit depth and rate, lossy its bitrate, and
+    /// whatever is missing is left out rather than shown as nothing.
+    #[test]
+    fn a_format_is_labelled_by_what_matters_for_its_kind() {
+        let flac = Format {
+            bit_depth: Some(24),
+            kbps: Some(1_480),
+            ..format("flac")
+        };
+        assert_eq!(flac.label(), "FLAC 24/44.1");
+        let mp3 = Format {
+            kbps: Some(320),
+            ..format("mp3")
+        };
+        assert_eq!(mp3.label(), "MP3 320");
+        let opus = Format {
+            sample_rate: Some(48_000),
+            kbps: Some(128),
+            ..format("opus")
+        };
+        assert_eq!(opus.label(), "Opus 128");
+        let wav = Format {
+            sample_rate: Some(96_000),
+            bit_depth: Some(16),
+            ..format("pcm_s16le")
+        };
+        assert_eq!(wav.label(), "PCM 16/96");
+        // An ALAC whose bit depth nothing says, and a lossy stream the
+        // server did not describe, name their rate instead.
+        assert_eq!(format("alac").label(), "ALAC 44.1");
+        assert_eq!(format("vorbis").label(), "Vorbis 44.1");
+        let unknown = Format {
+            sample_rate: None,
+            ..format("aac")
+        };
+        assert_eq!(unknown.label(), "AAC");
+    }
+
+    #[test]
+    fn lossless_is_the_codecs_that_keep_every_bit() {
+        for codec in ["flac", "alac", "pcm_s16le", "pcm_s24be", "pcm_f32le"] {
+            assert!(format(codec).lossless(), "{codec}");
+        }
+        for codec in ["mp3", "aac", "vorbis", "opus", "adpcm_ms", "pcm_mulaw"] {
+            assert!(!format(codec).lossless(), "{codec}");
+        }
+    }
+
+    #[test]
+    fn rates_read_as_kilohertz() {
+        assert_eq!(Format::khz(44_100), "44.1");
+        assert_eq!(Format::khz(48_000), "48");
+        assert_eq!(Format::khz(88_200), "88.2");
+        assert_eq!(Format::khz(192_000), "192");
     }
 
     #[test]

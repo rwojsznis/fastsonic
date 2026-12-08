@@ -37,7 +37,8 @@ use super::output::{Heard, Maintained, Output, PREFERRED_RATE, TARGET_QUEUE, Tok
 use super::queue::{Additions, Entry, Queue, QueueSnapshot, Rewound, local_track};
 use super::source::Http;
 use super::state::{
-    EngineEvent, LoadSpec, LocalState, LocalTrack, Notify, Playback, PlayerCommand, RepeatMode,
+    EngineEvent, Format, LoadSpec, LocalState, LocalTrack, Notify, Playback, PlayerCommand,
+    RepeatMode,
 };
 use super::{EngineConfig, Message};
 
@@ -1496,9 +1497,28 @@ impl Worker {
     }
 
     fn publish(&mut self) {
+        self.state.format = self.format();
         *self.shared.lock().unwrap_or_else(|p| p.into_inner()) = self.state.clone();
         (self.notify)(EngineEvent::State(self.state.clone()));
         self.reported = Instant::now();
+    }
+
+    /// The format of the song being heard, which is the front of `open`
+    /// and never a song joined behind it. The same song opening again
+    /// keeps the one it had; another song has none until it is open.
+    fn format(&self) -> Option<Format> {
+        if self.state.playback == Playback::Stopped {
+            return None;
+        }
+        let track = self.state.track.as_ref()?;
+        match self.open.front() {
+            Some(open) => Some(open.decoder.format(&open.track.uri)),
+            None => self
+                .state
+                .format
+                .clone()
+                .filter(|format| format.uri == track.uri),
+        }
     }
 
     /// The queue, pushed separately from the state: it is a list rather
@@ -1601,8 +1621,17 @@ fn stream_of(song: &Child, url: String, cache: Option<Arc<Cache>>) -> Stream {
         size: song.size.and_then(|size| u64::try_from(size).ok()),
         suffix: song.suffix.clone(),
         mime: song.content_type.clone(),
+        kbps: positive(song.bit_rate),
+        bit_depth: positive(song.bit_depth),
         cache,
     }
+}
+
+/// A number the server gave, when it is one: servers send 0 for unknown.
+fn positive(value: Option<i32>) -> Option<u32> {
+    value
+        .and_then(|value| u32::try_from(value).ok())
+        .filter(|value| *value > 0)
 }
 
 /// What a load plays, under which name, and from which row. A restore
@@ -1907,5 +1936,82 @@ mod tests {
             worker.state.error.as_deref(),
             Some("the audio stream stopped")
         );
+    }
+
+    /// A song open in `worker` at `rate`, with the device at 48 kHz.
+    fn opened(worker: &mut Worker, id: &str, rate: u32) -> Open {
+        Open {
+            decoder: super::super::decode::format_tests::served(rate, 48_000, None),
+            token: worker.token(),
+            track: LocalTrack {
+                uri: format!("sonic:track:{id}"),
+                ..LocalTrack::default()
+            },
+            fed: Duration::ZERO,
+            drained: false,
+            gain: 1.0,
+            seam: None,
+        }
+    }
+
+    /// The song and the rate of the format the interface is shown.
+    fn shown(worker: &Worker) -> Option<(String, Option<u32>)> {
+        let shared = worker.shared.lock().unwrap().format.clone();
+        assert_eq!(shared, worker.state.format, "what the interface reads");
+        shared.map(|format| (format.uri, format.sample_rate))
+    }
+
+    /// The format is the song being heard's: a song joined behind it shows
+    /// nothing of its own until the join is heard, and another song shows
+    /// none until it has opened. The same song opening again keeps its
+    /// own, and nothing is shown once playback stops.
+    #[test]
+    fn the_format_follows_the_song_being_heard() {
+        let (mut worker, _runtime) = idle_worker();
+        let a = opened(&mut worker, "a", 44_100);
+        worker.state.playback = Playback::Playing;
+        worker.state.track = Some(a.track.clone());
+        worker.open.push_back(a);
+        worker.publish();
+        let a = Some(("sonic:track:a".to_string(), Some(44_100)));
+        assert_eq!(shown(&worker), a);
+
+        let b = opened(&mut worker, "b", 48_000);
+        let token = b.token;
+        worker.open.push_back(b);
+        worker.publish();
+        assert_eq!(shown(&worker), a, "the next song is not heard yet");
+
+        worker.open.pop_front();
+        worker.crossed(Heard {
+            token,
+            position: Duration::ZERO,
+        });
+        let b = Some(("sonic:track:b".to_string(), Some(48_000)));
+        assert_eq!(shown(&worker), b);
+
+        // Opening the same song again, as after its audio stopped
+        // arriving, keeps it; another song has none until it is open.
+        worker.open.clear();
+        worker.state.playback = Playback::Loading;
+        worker.publish();
+        assert_eq!(shown(&worker), b);
+        worker.state.track = Some(LocalTrack {
+            uri: "sonic:track:c".into(),
+            ..LocalTrack::default()
+        });
+        worker.publish();
+        assert_eq!(shown(&worker), None);
+
+        let c = opened(&mut worker, "c", 44_100);
+        worker.open.push_back(c);
+        worker.state.playback = Playback::Paused;
+        worker.publish();
+        assert_eq!(
+            shown(&worker),
+            Some(("sonic:track:c".to_string(), Some(44_100)))
+        );
+        worker.fail("the audio stopped decoding".into());
+        assert_eq!(shown(&worker), None);
     }
 }

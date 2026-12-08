@@ -38,7 +38,9 @@ use crate::api::models::{
 use crate::api::subsonic::convert::{ART_SIZES, album_uri, artist_uri, playlist_uri, track_uri};
 use crate::app::App;
 use crate::backend::{AuthStatus, LocalPlayback};
-use crate::engine::{LocalState, LocalTrack, Playback, QueueRow, QueueSnapshot, RepeatMode};
+use crate::engine::{
+    Format, LocalState, LocalTrack, Playback, QueueRow, QueueSnapshot, RepeatMode,
+};
 use crate::model::*;
 
 /// The account signed in. A Subsonic user is a username and nothing else:
@@ -860,6 +862,14 @@ pub fn populate(app: &mut App) {
         error: None,
         seek_sequence: 0,
         track_sequence: 1,
+        format: Some(Format {
+            uri: playing.uri.clone(),
+            codec: "flac",
+            sample_rate: Some(44_100),
+            bit_depth: Some(24),
+            kbps: Some(1_480),
+            output_rate: Some(48_000),
+        }),
     });
 }
 
@@ -9390,6 +9400,61 @@ mod tests {
         app.search.more_error = Some("network error: offline".into());
         assert!(painted(&mut app, "Couldn't load more results"));
         assert!(!asks(&mut app), "a failed page is not asked for again");
+        app.backend.shutdown();
+    }
+
+    /// The player bar's badge names the format the engine reports for the
+    /// song playing, between Listening activity and Repeat. It is the first
+    /// thing to give way as the window narrows, and a format the engine
+    /// holds for another song is never drawn under this one.
+    #[test]
+    fn the_format_badge_gives_way_first_in_a_narrow_window() {
+        let (ctx, mut app) = accessible_app("format-badge");
+        let badge = |tree: &egui::accesskit::TreeUpdate| {
+            tree.nodes.iter().find_map(|(_, node)| {
+                (node.role() == egui::accesskit::Role::Label
+                    && node.value() == Some("FLAC 24/44.1"))
+                .then(|| node.bounds())
+                .flatten()
+            })
+        };
+        let mut badge_from = None;
+        let mut people_from = None;
+        for width in (760..=1600).step_by(8) {
+            let width = width as f32;
+            listeners_frame(&ctx, &mut app, width, vec![]);
+            let tree = listeners_frame(&ctx, &mut app, width, vec![]);
+            let repeat = button_bounds(&tree, "Repeat").expect("Repeat");
+            let people = button_bounds(&tree, "Listening activity");
+            if people.is_some() {
+                people_from.get_or_insert(width);
+            }
+            if let Some(shown) = badge(&tree) {
+                badge_from.get_or_insert(width);
+                let people = people.expect("Listening activity outlasts the badge");
+                assert!(shown.y0 > 700.0, "in the player bar at {width}");
+                assert!(
+                    shown.x1 <= people.x0,
+                    "before Listening activity at {width}"
+                );
+                assert!(shown.x0 - repeat.x1 >= 10.0, "clear of Repeat at {width}");
+            } else {
+                assert!(badge_from.is_none(), "it stays once shown, gone at {width}");
+            }
+        }
+        assert!(
+            badge_from.is_some_and(
+                |badge| people_from.is_some_and(|people| badge > people) && badge <= 1280.0
+            ),
+            "the badge from {badge_from:?}, Listening activity from {people_from:?}"
+        );
+
+        if let Some(format) = &mut app.local.format {
+            format.uri = "sonic:track:another".into();
+        }
+        listeners_frame(&ctx, &mut app, 1280.0, vec![]);
+        let tree = listeners_frame(&ctx, &mut app, 1280.0, vec![]);
+        assert!(badge(&tree).is_none(), "another song's format");
         app.backend.shutdown();
     }
 }
