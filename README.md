@@ -53,7 +53,7 @@ Apple developer account running.
 - [Custom themes](docs/_reference/settings-and-files.md#custom-themes): JSON
   colour palettes in a `themes` folder, picked in Settings after the built-in
   themes and applied at once, with an optional `tint` that washes page
-  headers when album art doesn't. Eight (Catppuccin, Nord, Rose Pine, Tokyo
+  headers when album art doesn't. Ten (Catppuccin, Nord, Rose Pine, Tokyo
   Night and others) are put there on first start, as files to use, change or
   delete. With Follow system, one palette for light mode and one for dark
   mode switch with the system.

@@ -304,9 +304,9 @@ as the system switches between light and dark, while it runs and without
 interrupting playback. The two choices are kept when you pick a single theme,
 and come back when you choose Follow system again.
 
-The first time Fastsonic starts, it puts eight palettes in the folder:
-Catppuccin, Catppuccin Latte, Nord, Ristretto, Rose Pine, Rose Pine Dawn,
-Rose Pine Moon and Tokyo Night. They are ordinary palette files: read them to
+The first time Fastsonic starts, it puts ten palettes in the folder:
+Catppuccin, Catppuccin Frappe, Catppuccin Latte, Catppuccin Macchiato, Nord,
+Ristretto, Rose Pine, Rose Pine Dawn, Rose Pine Moon and Tokyo Night. They are ordinary palette files: read them to
 see how a theme is written, change them, or delete the ones you do not want.
 Fastsonic never rewrites them, and a deleted one stays deleted;
 `.installed-palettes` in the folder records which it has already put there. A

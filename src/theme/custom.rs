@@ -336,10 +336,18 @@ fn read_theme(directory: &Path, filename: &str) -> Result<CustomTheme, String> {
 
 /// The palettes put in the themes folder on the first start, from
 /// fastframe-theme (see `assets/themes/README.md`).
-const BUNDLED: [(&str, &str); 8] = [
+const BUNDLED: [(&str, &str); 10] = [
+    (
+        "Catppuccin Frappe.json",
+        include_str!("../../assets/themes/Catppuccin Frappe.json"),
+    ),
     (
         "Catppuccin Latte.json",
         include_str!("../../assets/themes/Catppuccin Latte.json"),
+    ),
+    (
+        "Catppuccin Macchiato.json",
+        include_str!("../../assets/themes/Catppuccin Macchiato.json"),
     ),
     (
         "Catppuccin.json",
@@ -1119,6 +1127,38 @@ mod tests {
         let record = std::fs::read_to_string(themes.join(INSTALLED)).unwrap();
         assert_eq!(record.lines().count(), BUNDLED.len());
         std::fs::remove_dir_all(themes).unwrap();
+    }
+
+    /// An upgrade from a version with the first eight palettes brings the
+    /// Catppuccin variants once, never over a file of the user's, and puts
+    /// no palette deleted before back.
+    #[test]
+    fn an_upgrade_brings_the_catppuccin_variants_and_nothing_deleted() {
+        let themes = scratch("bundled-catppuccin");
+        let additions = ["Catppuccin Frappe.json", "Catppuccin Macchiato.json"];
+        let previous: String = BUNDLED
+            .iter()
+            .filter(|(name, _)| !additions.contains(name))
+            .map(|(name, _)| format!("{name}\n"))
+            .collect();
+        std::fs::write(themes.join(INSTALLED), previous).unwrap();
+        std::fs::write(themes.join("Catppuccin Macchiato.json"), "mine").unwrap();
+        install_bundled(&themes).unwrap();
+        let frappe = std::fs::read_to_string(themes.join("Catppuccin Frappe.json")).unwrap();
+        let macchiato = std::fs::read_to_string(themes.join("Catppuccin Macchiato.json")).unwrap();
+        let restored =
+            ["Catppuccin.json", "Catppuccin Latte.json"].map(|name| themes.join(name).exists());
+        std::fs::remove_file(themes.join(additions[0])).unwrap();
+        install_bundled(&themes).unwrap();
+        let back = themes.join(additions[0]).exists();
+        std::fs::remove_dir_all(themes).unwrap();
+        assert_eq!(
+            frappe,
+            include_str!("../../assets/themes/Catppuccin Frappe.json")
+        );
+        assert_eq!(macchiato, "mine");
+        assert_eq!(restored, [false, false]);
+        assert!(!back, "deleted after it arrived");
     }
 
     /// A record that cannot be read could be hiding deletions, so nothing

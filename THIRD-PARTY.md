@@ -48,13 +48,14 @@ SOFTWARE.
 
 ---
 
-## `assets/themes/*.json` — fastframe 0.1.5
+## `assets/themes/*.json` — fastframe 0.1.5 and 0.19.0
 
-The eight palettes Fastsonic puts in the themes folder (Catppuccin, Catppuccin
-Latte, Nord, Ristretto, Rose Pine, Rose Pine Dawn, Rose Pine Moon and Tokyo
-Night) are copied unchanged from `crates/fastframe-theme/themes/` in
-[fastframe](https://github.com/crmne/fastframe) 0.1.5, commit `027ce53`,
-licensed MIT. Fastsonic reads them with its own code rather than depending on
+The palettes Fastsonic puts in the themes folder are copied unchanged from
+`crates/fastframe-theme/themes/` in [fastframe](https://github.com/crmne/fastframe),
+licensed MIT: Catppuccin, Catppuccin Latte, Nord, Ristretto, Rose Pine, Rose
+Pine Dawn, Rose Pine Moon and Tokyo Night from 0.1.5, commit `027ce53`, and
+Catppuccin Frappe and Catppuccin Macchiato from 0.19.0, commit `a7dc9bd`.
+Fastsonic reads them with its own code rather than depending on
 `fastframe-theme`.
 
 ```
