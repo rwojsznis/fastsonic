@@ -334,7 +334,10 @@ fn scan() -> Vec<Fallback> {
     // that chose it.
     let mut fonts: Vec<Fallback> = Vec::new();
     let mut taken: Vec<(PathBuf, u32)> = Vec::new();
-    for (script, probe, _) in FALLBACK_SCRIPTS {
+    // The scripts each registered face was chosen for, by position in
+    // FALLBACK_SCRIPTS.
+    let mut serves: Vec<Vec<usize>> = Vec::new();
+    for (position, (script, probe, _)) in FALLBACK_SCRIPTS.iter().enumerate() {
         if *script == "hans" && already_draws(&fonts, *probe) {
             continue;
         }
@@ -347,7 +350,11 @@ fn scan() -> Vec<Fallback> {
             candidate.path.display(),
             candidate.index
         );
-        if taken.contains(&(candidate.path.clone(), candidate.index)) {
+        if let Some(face) = taken
+            .iter()
+            .position(|(path, index)| *path == candidate.path && *index == candidate.index)
+        {
+            serves[face].push(position);
             continue;
         }
         let bytes = match std::fs::read(&candidate.path) {
@@ -358,13 +365,71 @@ fn scan() -> Vec<Fallback> {
             }
         };
         taken.push((candidate.path.clone(), candidate.index));
+        serves.push(vec![position]);
         fonts.push(Fallback {
             name: format!("fallback-{script}"),
             bytes,
             index: candidate.index,
         });
     }
-    fonts
+    in_coverage_order(fonts, &serves)
+}
+
+/// `fonts` reordered by [`coverage_order`], given the scripts (by position
+/// in [`FALLBACK_SCRIPTS`]) each face was chosen for.
+#[cfg(not(target_os = "macos"))]
+fn in_coverage_order(fonts: Vec<Fallback>, serves: &[Vec<usize>]) -> Vec<Fallback> {
+    // Each face is asked once per script, not once per comparison.
+    let coverage: Vec<Vec<bool>> = fonts
+        .iter()
+        .map(|face| {
+            let font = skrifa::FontRef::from_index(&face.bytes, face.index).ok();
+            FALLBACK_SCRIPTS
+                .iter()
+                .map(|(_, probe, _)| font.as_ref().is_some_and(|font| draws(font, *probe)))
+                .collect()
+        })
+        .collect();
+    let order = coverage_order(serves, |face, script| coverage[face][script]);
+    let mut fonts: Vec<Option<Fallback>> = fonts.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .filter_map(|face| fonts[face].take())
+        .collect()
+}
+
+/// The order to register faces in, so each script is drawn by the face
+/// chosen for it.
+///
+/// epaint draws a grapheme cluster with the first face in the family that
+/// maps its first character, so a face chosen for one script shadows the
+/// face chosen for any other script it also maps. On Windows, Arial Unicode
+/// MS, chosen for Hangul, mapped Bengali and drew it ahead of Noto Sans
+/// Bengali, and the conjuncts of a Bengali title fell apart. A face
+/// therefore moves behind every face chosen for a script it maps but was
+/// not chosen for.
+///
+/// `serves[face]` lists the scripts `face` was chosen for, and
+/// `draws(face, script)` says whether it draws that script's probe.
+/// Otherwise the registration order is kept, and where faces each draw
+/// another's script in a cycle, the one registered first goes first.
+#[cfg(any(not(target_os = "macos"), test))]
+fn coverage_order(serves: &[Vec<usize>], draws: impl Fn(usize, usize) -> bool) -> Vec<usize> {
+    // Whether `face` must follow `other`, which was chosen for a script
+    // `face` also draws. Each script has one face chosen for it.
+    let follows = |face: usize, other: usize| {
+        face != other && serves[other].iter().any(|script| draws(face, *script))
+    };
+    let mut remaining: Vec<usize> = (0..serves.len()).collect();
+    let mut order = Vec::with_capacity(remaining.len());
+    while !remaining.is_empty() {
+        let next = remaining
+            .iter()
+            .position(|&face| !remaining.iter().any(|&other| follows(face, other)))
+            .unwrap_or(0);
+        order.push(remaining.remove(next));
+    }
+    order
 }
 
 /// Probes every font file below `dir`, keeping the best face per script.
@@ -974,6 +1039,97 @@ mod tests {
         assert!(is_font_file(Path::new("/x/PingFang.otf")));
         assert!(!is_font_file(Path::new("/x/fonts.dir")));
         assert!(!is_font_file(Path::new("/x/README")));
+    }
+
+    /// The position of a script in [`FALLBACK_SCRIPTS`].
+    fn position(name: &str) -> usize {
+        FALLBACK_SCRIPTS
+            .iter()
+            .position(|(script, _, _)| *script == name)
+            .unwrap()
+    }
+
+    /// Arial Unicode MS, chosen for Hangul, and Nirmala UI, chosen for
+    /// Devanagari, both map Bengali. Registered in script order they drew
+    /// Bengali ahead of Noto Sans Bengali, and its conjuncts fell apart.
+    #[test]
+    fn each_script_is_drawn_by_the_face_chosen_for_it() {
+        let (hangul, devanagari, bengali) = (
+            position("hangul"),
+            position("devanagari"),
+            position("bengali"),
+        );
+        // Arial Unicode MS, Nirmala UI, Noto Sans Bengali.
+        let serves = [vec![hangul], vec![devanagari], vec![bengali]];
+        let draws = |face: usize, script: usize| match face {
+            0 => true,
+            1 => script == devanagari || script == bengali,
+            _ => script == bengali,
+        };
+        assert_eq!(coverage_order(&serves, draws), [2, 1, 0]);
+    }
+
+    #[test]
+    fn faces_that_do_not_overlap_keep_their_order() {
+        let serves = [
+            vec![position("han")],
+            vec![position("arabic")],
+            vec![position("thai")],
+        ];
+        let draws = |face: usize, script: usize| serves[face].contains(&script);
+        assert_eq!(coverage_order(&serves, draws), [0, 1, 2]);
+        assert!(coverage_order(&[], |_, _| true).is_empty());
+    }
+
+    /// Every script a face was chosen for counts, not only the one it is
+    /// registered under: Segoe UI, registered for Arabic, was also chosen
+    /// for Hebrew, so a face drawing Hebrew follows it.
+    #[test]
+    fn a_face_chosen_for_several_scripts_is_honoured_for_each() {
+        let (arabic, hebrew, armenian) =
+            (position("arabic"), position("hebrew"), position("armenian"));
+        let serves = [vec![armenian], vec![arabic, hebrew]];
+        let draws = |face: usize, script: usize| face == 0 || serves[face].contains(&script);
+        assert_eq!(coverage_order(&serves, draws), [1, 0]);
+    }
+
+    #[test]
+    fn faces_drawing_each_others_scripts_keep_the_registration_order() {
+        let serves = [vec![position("arabic")], vec![position("hebrew")]];
+        assert_eq!(coverage_order(&serves, |_, _| true), [0, 1]);
+        // A face moves ahead only of a face that shadows it.
+        let serves = [
+            vec![position("arabic")],
+            vec![position("hebrew")],
+            vec![position("armenian")],
+        ];
+        let draws = |face: usize, script: usize| face == 0 || serves[face].contains(&script);
+        assert_eq!(coverage_order(&serves, draws), [1, 2, 0]);
+    }
+
+    /// Ebrima, chosen on Windows for N'Ko and Vai, also maps Tifinagh;
+    /// where a Tifinagh face was chosen too, Ebrima goes behind it. Gadugi,
+    /// chosen for Cherokee and the syllabics, keeps its place ahead of
+    /// faces for scripts it does not map.
+    #[test]
+    fn a_windows_face_chosen_for_several_scripts_follows_their_own_faces() {
+        let (nko, vai, tifinagh) = (position("nko"), position("vai"), position("tifinagh"));
+        let (cherokee, syllabics, tai_le) = (
+            position("cherokee"),
+            position("canadian-syllabics"),
+            position("tai-le"),
+        );
+        // Gadugi, Ebrima, Noto Sans Tifinagh, Microsoft Tai Le.
+        let serves = [
+            vec![cherokee, syllabics],
+            vec![nko, vai],
+            vec![tifinagh],
+            vec![tai_le],
+        ];
+        let draws = |face: usize, script: usize| {
+            serves[face].contains(&script) || (face == 1 && script == tifinagh)
+        };
+        assert_eq!(coverage_order(&serves, draws), [0, 2, 1, 3]);
     }
 
     /// macOS ships Tai Le and Limbu faces, which CoreText now names for the
