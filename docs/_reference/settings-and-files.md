@@ -438,7 +438,11 @@ there is one from the same run. Each start keeps the run before as
 `fastsonic.previous.log`, so after restarting a Fastsonic that hung, attach
 that one; one over 100 MiB, which only an older version leaves, is deleted
 instead. A second launch that
-only brings the running window forward leaves both logs alone. A window that stops responding for a quarter of a second or more
+only brings the running window forward leaves both logs alone. When copies
+run at once anyway, because the check for a running Fastsonic could not be
+made (no D-Bus session on Linux, or another program holding its port), a
+start never replaces a log a running copy still writes: the run before goes
+to `fastsonic.previous.2.log`, or the next number no running copy writes. A window that stops responding for a quarter of a second or more
 is logged as a warning with how long it stalled, at most once every ten
 seconds, the next warning counting the stalls in between.
 

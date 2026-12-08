@@ -817,43 +817,165 @@ impl OpenLog {
 
     /// Moves the full log aside, replacing an older full one, and starts a
     /// new one, so the run keeps between one and two files of its latest
-    /// lines.
+    /// lines. When a copy started later moved this log aside, the file at
+    /// the log's path is that copy's, so this one starts over in place.
     fn start_over(&mut self) {
-        // Windows renames no open file.
-        drop(self.file.take());
         self.written = 0;
+        if let Some(mut file) = self.file.take() {
+            if !is_at(&file, &self.path) {
+                // Its new name is not known here.
+                let emptied = file
+                    .set_len(0)
+                    .and_then(|()| std::io::Seek::rewind(&mut file));
+                self.file = emptied.is_ok().then_some(file);
+                return;
+            }
+            // Windows renames no open file.
+            drop(file);
+        }
         // When the rename fails the new file replaces the full one: a short
         // log is better than one without a limit.
         let _ = std::fs::rename(&self.path, &self.full);
-        self.file = fastsonic::util::open_log(&self.path, &mut truncating()).ok();
+        self.file = open_held_log(&self.path).ok();
     }
 }
 
-fn truncating() -> std::fs::OpenOptions {
+/// Creates the run's log at `path`, empty and readable by the user alone,
+/// and marks it as in use ([`hold`]).
+fn open_held_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
-    options
+    let file = fastsonic::util::open_log(path, &mut options)?;
+    hold(&file);
+    Ok(file)
+}
+
+/// The `number`th name for an earlier run's log: `previous` itself for the
+/// first, then `fastsonic.previous.2.log`, `fastsonic.previous.3.log` and
+/// so on.
+fn kept_log(previous: &std::path::Path, number: usize) -> std::path::PathBuf {
+    if number < 2 {
+        return previous.to_owned();
+    }
+    let mut name = previous.file_stem().unwrap_or_default().to_os_string();
+    name.push(format!(".{number}"));
+    if let Some(extension) = previous.extension() {
+        name.push(".");
+        name.push(extension);
+    }
+    previous.with_file_name(name)
+}
+
+/// Moves the earlier run's log aside, to the first kept name
+/// ([`kept_log`]) that no running copy writes, so a copy started while
+/// another runs never replaces that copy's log.
+///
+/// The earlier run's log is worth more than a failed rename: the new file
+/// is made either way. Kept logs no running copy writes that are over
+/// [`HUGE_LOG_FACTOR`] times `limit` are deleted: only a version without
+/// the limit leaves one, and it can fill the disk.
+fn keep_earlier_log(paths: &LogPaths<'_>, limit: u64) {
+    let kept_logs = || (1..).map(|number| kept_log(paths.previous, number));
+    let Some(kept) = kept_logs().find(|kept| !in_use(kept)) else {
+        return;
+    };
+    if std::fs::rename(paths.current, &kept).is_ok() {
+        // A version before logs were private left it readable by others.
+        fastsonic::util::make_log_private(&kept);
+    }
+    let huge = limit.saturating_mul(HUGE_LOG_FACTOR);
+    for kept in kept_logs().take_while(|kept| std::fs::symlink_metadata(kept).is_ok()) {
+        let too_big = std::fs::symlink_metadata(&kept)
+            .is_ok_and(|found| found.is_file() && found.len() > huge);
+        if too_big && !in_use(&kept) {
+            let _ = std::fs::remove_file(&kept);
+        }
+    }
+}
+
+/// Marks the log this run writes as in use, for [`in_use`] in copies
+/// started while this one runs. On Unix it is an advisory lock, which
+/// readers of the log never notice and which moves with the file when a
+/// later copy renames it. On Windows the open file is mark enough: a lock
+/// there would keep everyone else from reading the log.
+fn hold(file: &std::fs::File) {
+    // Without the lock the log is still written, as before there was one.
+    #[cfg(unix)]
+    let _ = file.try_lock();
+    #[cfg(not(unix))]
+    let _ = file;
+}
+
+/// Whether a running copy writes the log at `path`. A missing file, a
+/// link, or one whose state cannot be told is not in use, and is replaced
+/// as before.
+fn in_use(path: &std::path::Path) -> bool {
+    // A link may lead to a pipe, which would block the open below.
+    std::fs::symlink_metadata(path).is_ok_and(|found| found.is_file()) && held(path)
+}
+
+/// Whether another open file holds the log at `path`: on Unix, the lock
+/// that [`hold`] takes.
+#[cfg(unix)]
+fn held(path: &std::path::Path) -> bool {
+    std::fs::File::open(path).is_ok_and(|file| {
+        matches!(
+            file.try_lock_shared(),
+            Err(std::fs::TryLockError::WouldBlock)
+        )
+    })
+}
+
+/// Whether another open file holds the log at `path`: on Windows, whether
+/// it cannot be opened for this process alone. A running copy writing it
+/// is the usual reason; anything else holding it open only leaves it in
+/// place too.
+#[cfg(windows)]
+fn held(path: &std::path::Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    // `ERROR_SHARING_VIOLATION`.
+    const SHARING_VIOLATION: i32 = 32;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(path)
+        .is_err_and(|error| error.raw_os_error() == Some(SHARING_VIOLATION))
+}
+
+/// Whether the open `file` is still the one at `path`, and not moved aside
+/// by a copy started later.
+#[cfg(unix)]
+fn is_at(file: &std::fs::File, path: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (file.metadata(), std::fs::symlink_metadata(path)) {
+        (Ok(open), Ok(found)) => open.dev() == found.dev() && open.ino() == found.ino(),
+        _ => false,
+    }
+}
+
+/// Whether the open `file` is still the one at `path`. Without a stable
+/// file identity in the standard library here, its size and creation time
+/// stand in: another copy's log matching both is unlikely.
+#[cfg(not(unix))]
+fn is_at(file: &std::fs::File, path: &std::path::Path) -> bool {
+    match (file.metadata(), std::fs::metadata(path)) {
+        (Ok(open), Ok(found)) => {
+            open.len() == found.len() && open.created().ok() == found.created().ok()
+        }
+        _ => false,
+    }
 }
 
 impl LogFile {
     /// Starts `paths.current` afresh, keeping the earlier run's file as
     /// `paths.previous`, so a run that hung and was killed still has its log
-    /// after the restart. The file is kept under `limit` bytes by moving it
-    /// to `paths.full` when it fills. Without a file, logging stays on
-    /// stderr.
+    /// after the restart. While a copy that is still running writes that
+    /// one, as copies the single-instance guard could not keep apart do,
+    /// the earlier run's file goes to the next free numbered name instead
+    /// ([`kept_log`]). The file is kept under `limit` bytes by moving it to
+    /// `paths.full` when it fills. Without a file, logging stays on stderr.
     fn open(&self, paths: &LogPaths<'_>, limit: u64) -> std::io::Result<()> {
-        // The earlier run's log is worth more than a failed rename: the new
-        // file is made either way.
-        if std::fs::rename(paths.current, paths.previous).is_ok() {
-            // A version before logs were private left it readable by others.
-            fastsonic::util::make_log_private(paths.previous);
-        }
-        let huge = limit.saturating_mul(HUGE_LOG_FACTOR);
-        if std::fs::symlink_metadata(paths.previous)
-            .is_ok_and(|found| found.is_file() && found.len() > huge)
-        {
-            let _ = std::fs::remove_file(paths.previous);
-        }
+        keep_earlier_log(paths, limit);
         let mut sink = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
         let pending = match std::mem::replace(&mut *sink, LogSink::Off) {
             LogSink::Pending(pending) => pending,
@@ -862,7 +984,7 @@ impl LogFile {
                 return Ok(());
             }
         };
-        let file = fastsonic::util::open_log(paths.current, &mut truncating())?;
+        let file = open_held_log(paths.current)?;
         let mut log = OpenLog {
             path: paths.current.to_owned(),
             full: paths.full.to_owned(),
@@ -1554,6 +1676,173 @@ mod native_window_tests {
         LogFile::default().open(&paths, 10).unwrap();
         assert_eq!(std::fs::read_to_string(&previous).unwrap().len(), 100);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn log_folder(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("fastsonic-log-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A copy of the app started on `dir`'s logs, as one the single-instance
+    /// guard could not keep apart from another starts.
+    fn start_copy(dir: &std::path::Path) -> LogFile {
+        let log = LogFile::default();
+        let paths = LogPaths {
+            current: &dir.join("fastsonic.log"),
+            previous: &dir.join("fastsonic.previous.log"),
+            full: &dir.join("fastsonic.1.log"),
+        };
+        log.open(&paths, LOG_LIMIT).unwrap();
+        log
+    }
+
+    fn log_through(log: &LogFile, line: &str) {
+        use std::io::Write;
+        let mut log = log.clone();
+        log.write_all(line.as_bytes()).unwrap();
+        log.flush().unwrap();
+    }
+
+    #[test]
+    fn earlier_logs_are_numbered_after_the_previous_one() {
+        let previous = std::path::Path::new("/state/fastsonic.previous.log");
+        assert_eq!(kept_log(previous, 1), previous);
+        assert_eq!(
+            kept_log(previous, 2),
+            std::path::Path::new("/state/fastsonic.previous.2.log")
+        );
+    }
+
+    #[test]
+    fn a_log_is_in_use_while_its_copy_runs() {
+        let dir = log_folder("in-use");
+        let path = dir.join("fastsonic.log");
+        let missing = in_use(&path);
+        let running = start_copy(&dir);
+        let while_running = in_use(&path);
+        drop(running);
+        let after = in_use(&path);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!((missing, while_running, after), (false, true, false));
+    }
+
+    /// Copies running at once: the third start keeps the second copy's log
+    /// under a new name instead of replacing the previous log, which the
+    /// first copy still writes.
+    #[test]
+    fn copies_running_at_once_each_keep_their_log() {
+        let dir = log_folder("copies");
+        let first = start_copy(&dir);
+        let second = start_copy(&dir);
+        let third = start_copy(&dir);
+        log_through(&first, "from the first copy\n");
+        log_through(&second, "from the second copy\n");
+        log_through(&third, "from the third copy\n");
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+        let logs = [
+            read("fastsonic.log"),
+            read("fastsonic.previous.log"),
+            read("fastsonic.previous.2.log"),
+        ];
+        drop((first, second, third));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            logs,
+            [
+                "from the third copy\n",
+                "from the first copy\n",
+                "from the second copy\n"
+            ]
+        );
+    }
+
+    /// Kept logs no running copy writes are replaced as before: once the
+    /// first copy quits, the previous log takes the next earlier run again,
+    /// and a numbered log left by a copy that quit is reused, not added to.
+    #[test]
+    fn a_kept_log_no_copy_writes_is_replaced() {
+        let dir = log_folder("quit");
+        std::fs::write(dir.join("fastsonic.previous.2.log"), "a copy that quit\n").unwrap();
+        let first = start_copy(&dir);
+        let second = start_copy(&dir);
+        let third = start_copy(&dir);
+        log_through(&second, "from the second copy\n");
+        log_through(&third, "from the third copy\n");
+        drop(first);
+        let fourth = start_copy(&dir);
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+        let logs = [
+            read("fastsonic.previous.log"),
+            read("fastsonic.previous.2.log"),
+        ];
+        let third_kept = dir.join("fastsonic.previous.3.log").exists();
+        drop((second, third, fourth));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(logs, ["from the third copy\n", "from the second copy\n"]);
+        assert!(!third_kept, "no new name while a free one is left");
+    }
+
+    /// A later copy moved this copy's log aside: the file at the log's path
+    /// is the later copy's and stays as it is, and this copy's log starts
+    /// over where it now is. Unix only: elsewhere files are told apart by
+    /// size and creation time, which this test cannot control.
+    #[cfg(unix)]
+    #[test]
+    fn a_log_another_copy_moved_aside_starts_over_in_place() {
+        use std::io::Write;
+        let dir = log_folder("moved");
+        let path = dir.join("fastsonic.log");
+        let paths = LogPaths {
+            current: &path,
+            previous: &dir.join("fastsonic.previous.log"),
+            full: &dir.join("fastsonic.1.log"),
+        };
+        let mut log = LogFile::default();
+        log.open(&paths, 12).unwrap();
+        log.write_all(b"first\n").unwrap();
+        std::fs::rename(&path, dir.join("fastsonic.previous.log")).unwrap();
+        std::fs::write(&path, "the later copy's log\n").unwrap();
+        log.write_all(b"second\n").unwrap();
+        log.write_all(b"3rd\n").unwrap();
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+        let logs = [
+            read("fastsonic.log"),
+            read("fastsonic.previous.log"),
+            read("fastsonic.1.log"),
+        ];
+        drop(log);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(logs, ["the later copy's log\n", "second\n3rd\n", ""]);
+    }
+
+    /// Every kept log far past the limit is deleted at start, the numbered
+    /// ones too, and smaller ones are kept.
+    #[test]
+    fn huge_numbered_earlier_logs_are_deleted_at_start() {
+        let dir = log_folder("huge-numbered");
+        let path = dir.join("fastsonic.log");
+        let previous = dir.join("fastsonic.previous.log");
+        std::fs::write(&path, "x".repeat(101)).unwrap();
+        std::fs::write(&previous, "x".repeat(500)).unwrap();
+        std::fs::write(dir.join("fastsonic.previous.2.log"), "y".repeat(101)).unwrap();
+        std::fs::write(dir.join("fastsonic.previous.3.log"), "z".repeat(100)).unwrap();
+        let paths = LogPaths {
+            current: &path,
+            previous: &previous,
+            full: &dir.join("fastsonic.1.log"),
+        };
+        let log = LogFile::default();
+        log.open(&paths, 10).unwrap();
+        let exists = [
+            "fastsonic.previous.log",
+            "fastsonic.previous.2.log",
+            "fastsonic.previous.3.log",
+        ]
+        .map(|name| dir.join(name).exists());
+        drop(log);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(exists, [false, false, true]);
     }
 
     /// A slow update is logged with its length, once per stall, and a
