@@ -59,6 +59,9 @@ const STARTS_WINDOWED: bool =
 const RESTART_BEFORE_PREVIOUS: u32 = 3_000;
 
 const TOAST_LIFETIME: Duration = Duration::from_millis(3200);
+/// Identical errors arriving closer than this are one event, not several:
+/// a queued click can ask again before the last answer lands.
+const TOAST_DEDUPE: Duration = Duration::from_secs(3);
 const OPTIMISTIC_HOLD: Duration = Duration::from_millis(2500);
 
 /// How long a newly started context remains visible while the backend catches up.
@@ -6682,6 +6685,13 @@ impl App {
     pub fn toast_error(&mut self, message: impl Into<String>) {
         let message = message.into();
         log::warn!("{message}");
+        if self.toasts.last().is_some_and(|toast| {
+            toast.kind == ToastKind::Error
+                && toast.message == message
+                && toast.created.elapsed() < TOAST_DEDUPE
+        }) {
+            return;
+        }
         self.toasts.push(Toast {
             message,
             kind: ToastKind::Error,
@@ -13665,6 +13675,23 @@ mod tests {
         assert_eq!(app.listeners, Loadable::NotLoaded);
         app.receive_listeners(asked, Ok(vec![listener("ann", None, "s1")]));
         assert_eq!(app.listeners, Loadable::NotLoaded);
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn identical_error_toasts_are_collapsed() {
+        let mut app = headless_app();
+        app.toast_error("Couldn't start playback: the server is not answering.");
+        app.toast_error("Couldn't start playback: the server is not answering.");
+        assert_eq!(app.toasts.len(), 1, "the same failure is shown once");
+
+        app.toast_error("Couldn't skip: the server is not answering.");
+        assert_eq!(app.toasts.len(), 2, "a different failure is still news");
+
+        // Once the newest toast has faded, saying it again is news too.
+        app.toasts.last_mut().unwrap().created = Instant::now() - Duration::from_secs(5);
+        app.toast_error("Couldn't skip: the server is not answering.");
+        assert_eq!(app.toasts.len(), 3);
         app.backend.shutdown();
     }
 
