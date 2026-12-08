@@ -148,8 +148,9 @@ features; Navidrome-only personalisation sections may be empty.
   Playback on this computer > Tray icon** shows it in colour, white or
   black. The macOS menu bar already draws it black or white to match itself.
   Show on an open window brings it forward; Wayland compositors refuse
-  that to the app itself, except niri, which Fastsonic asks through
-  `niri msg` to focus the window and switch to its workspace.
+  that to the app itself, except niri and Hyprland, which Fastsonic asks
+  through `niri msg` or `hyprctl dispatch` to focus the window and switch
+  to its workspace.
 - Space plays and pauses—even when a row or button has focus—Ctrl+F or `/`
   searches, selecting the current query so typing replaces it, and `Q` opens
   the queue. The other single-key shortcuts, such
