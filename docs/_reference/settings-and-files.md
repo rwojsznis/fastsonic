@@ -246,7 +246,10 @@ buttons instead, and changing it replaces only the native window. On GNOME
 the buttons follow the desktop's button layout, left or right and only those
 it shows, drawn with its icon theme's pictures; both come from the desktop
 portal, so a Flatpak sees them too. Other Linux desktops get Minimize,
-Maximize and Close on the right. On Windows, **Show in taskbar** under Mini
+Maximize and Close on the right. On Windows the buttons fill the title bar's
+height and, on a maximized window, reach its top and right edges, so the
+top-right pixel lands on Close as in Windows' own apps; on a restored window
+they start where the resize border ends. On Windows, **Show in taskbar** under Mini
 player (`winamp_show_taskbar`, on by default) decides
 whether the mini player keeps a taskbar button; the main window always keeps
 its own. Linux X11 sessions offer the same switch; Wayland and macOS do not.

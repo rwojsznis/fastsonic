@@ -675,9 +675,13 @@ pub(super) fn window_controls_reservation(
 /// Windows' square caption buttons at the top right, or on Linux round ones
 /// where the desktop's button layout puts them.
 pub fn window_controls(ui: &mut egui::Ui, palette: &theme::Palette) {
-    if !windows_chrome_visible_here(ui.ctx()) {
-        return;
+    if windows_chrome_visible_here(ui.ctx()) {
+        caption_buttons(ui, palette);
     }
+}
+
+/// Draws the window buttons, whether or not the title bar is chosen.
+fn caption_buttons(ui: &mut egui::Ui, palette: &theme::Palette) {
     let maximized = ui
         .ctx()
         .input(|input| input.viewport().maximized.unwrap_or(false));
@@ -700,18 +704,17 @@ pub fn window_controls(ui: &mut egui::Ui, palette: &theme::Palette) {
         .as_slice(),
     )];
     #[cfg(target_os = "linux")]
-    let (margin, top, spacing) = (
+    let (margin, top, spacing, height) = (
         LINUX_CONTROLS_MARGIN,
         LINUX_CONTROLS_MARGIN,
         LINUX_CONTROLS_SPACING,
+        LINUX_CONTROL_SIZE,
     );
-    // Windows centres its 36-point buttons in the custom header.
     #[cfg(not(target_os = "linux"))]
-    let (margin, top, spacing) = (
-        WINDOW_RESIZE_BORDER,
-        (WINDOWS_WINDOW_CONTROLS_HEIGHT - 36.0) / 2.0 + 2.0,
-        0.0,
-    );
+    let (margin, top, spacing, height) = {
+        let (inset, height) = windows_buttons(maximized, WINDOWS_WINDOW_CONTROLS_HEIGHT);
+        (inset, inset, 0.0, height)
+    };
     for (right, buttons) in groups {
         if buttons.is_empty() {
             continue;
@@ -728,11 +731,22 @@ pub fn window_controls(ui: &mut egui::Ui, palette: &theme::Palette) {
                 ui.spacing_mut().item_spacing.x = spacing;
                 ui.horizontal(|ui| {
                     for &button in buttons {
-                        window_button(ui, palette, button, maximized);
+                        window_button(ui, palette, button, maximized, height);
                     }
                 });
             });
     }
+}
+
+/// How far in from the window's top and right edges Windows' buttons
+/// start, and how tall they are: from the edges themselves down to the
+/// header's foot while the window is maximized, so a pointer pushed along
+/// the top edge or into the corner lands on them, as on Windows' own title
+/// bar. Otherwise they start where the resize border ends.
+#[cfg(any(not(target_os = "linux"), test))]
+fn windows_buttons(maximized: bool, header_height: f32) -> (f32, f32) {
+    let inset = if maximized { 0.0 } else { WINDOW_RESIZE_BORDER };
+    (inset, header_height - inset)
 }
 
 fn window_button(
@@ -740,6 +754,7 @@ fn window_button(
     palette: &theme::Palette,
     button: crate::window::WindowButton,
     maximized: bool,
+    height: f32,
 ) {
     use crate::window::WindowButton;
     let (icon, tooltip, command) = match button {
@@ -776,7 +791,7 @@ fn window_button(
         // even padding for the button to stay round.
         ui.spacing_mut().button_padding = vec2(6.0, 6.0);
         ui.add_sized(
-            egui::Vec2::splat(LINUX_CONTROL_SIZE),
+            egui::Vec2::splat(height),
             egui::Button::image(image)
                 .fill(palette.surface_hover)
                 .corner_radius(CornerRadius::same((LINUX_CONTROL_SIZE / 2.0) as u8)),
@@ -788,7 +803,7 @@ fn window_button(
         ui.scope(|ui| {
             caption_feedback(ui, button == WindowButton::Close);
             ui.add_sized(
-                egui::Vec2::splat(36.0),
+                vec2(36.0, height),
                 egui::Button::image(image).frame_when_inactive(false),
             )
         })
@@ -801,7 +816,7 @@ fn window_button(
 
 /// Windows' caption feedback: a light wash over Minimize and Maximize while
 /// hovered and red under Close, each dimmer while pressed, so they show on
-/// dark backgrounds too.
+/// dark backgrounds too, square to meet the window's edges.
 #[cfg(not(target_os = "linux"))]
 fn caption_feedback(ui: &mut egui::Ui, close: bool) {
     let (hover, pressed) = if close {
@@ -820,6 +835,7 @@ fn caption_feedback(ui: &mut egui::Ui, close: bool) {
         state.bg_fill = fill;
         state.weak_bg_fill = fill;
         state.bg_stroke = Stroke::NONE;
+        state.corner_radius = CornerRadius::ZERO;
     }
 }
 
@@ -864,8 +880,11 @@ fn resize_direction(
         position.y - window.top(),
         window.bottom() - position.y,
     ];
-    let mut x = i8::from(right <= WINDOW_RESIZE_BORDER) - i8::from(left <= WINDOW_RESIZE_BORDER);
-    let mut y = i8::from(bottom <= WINDOW_RESIZE_BORDER) - i8::from(top <= WINDOW_RESIZE_BORDER);
+    // The border is the first WINDOW_RESIZE_BORDER points in from each
+    // edge, so on a restored window the caption buttons, which start where
+    // it ends, share no row with it.
+    let mut x = i8::from(right < WINDOW_RESIZE_BORDER) - i8::from(left < WINDOW_RESIZE_BORDER);
+    let mut y = i8::from(bottom < WINDOW_RESIZE_BORDER) - i8::from(top < WINDOW_RESIZE_BORDER);
     if y != 0 {
         x = i8::from(right <= WINDOW_RESIZE_CORNER) - i8::from(left <= WINDOW_RESIZE_CORNER);
     }
@@ -1133,6 +1152,59 @@ mod window_chrome_tests {
                 resize_direction(window, position).map(|hit| hit.0),
                 expected
             );
+        }
+    }
+
+    /// Windows' buttons reach the top right corner of a maximized window,
+    /// so a pointer pushed along the top edge or into the corner lands on
+    /// them. Otherwise they start where the resize border ends, with no gap
+    /// between.
+    #[test]
+    fn windows_buttons_reach_the_edges_the_resize_border_leaves() {
+        use egui::ResizeDirection as D;
+        assert_eq!(windows_buttons(true, 48.0), (0.0, 48.0));
+        let (inset, height) = windows_buttons(false, 48.0);
+        assert_eq!(inset + height, 48.0, "down to the header's foot");
+        let window = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let at = |x, y| resize_direction(window, egui::pos2(x, y)).map(|hit| hit.0);
+        assert_eq!(at(800.0 - inset - 0.5, inset + 0.5), None, "the buttons");
+        assert_eq!(
+            at(800.0 - inset - 0.5, inset),
+            None,
+            "the buttons' top row is not also the resize border"
+        );
+        assert_eq!(at(700.0, inset - 0.5), Some(D::North));
+        assert_eq!(at(800.0 - inset + 0.5, 20.0), Some(D::East));
+    }
+
+    /// The buttons Windows' controls draw fill the top right corner of a
+    /// maximized window and stop at the resize border of a restored one.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn windows_buttons_are_drawn_from_the_edges_they_reach() {
+        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let palette = theme::Palette::dark();
+        for maximized in [true, false] {
+            let ctx = egui::Context::default();
+            for _ in 0..3 {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                let viewport = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+                viewport.maximized = Some(maximized);
+                let mut output = ctx.run_ui(input, |ui| caption_buttons(ui, &palette));
+                output.textures_delta.clear();
+            }
+            let id = egui::Id::new("windows-window-controls");
+            let buttons = ctx.memory(|memory| memory.area_rect(id));
+            let (inset, height) = windows_buttons(maximized, WINDOWS_WINDOW_CONTROLS_HEIGHT);
+            let expected = Rect::from_min_max(
+                egui::pos2(800.0 - inset - 3.0 * 36.0, inset),
+                egui::pos2(800.0 - inset, WINDOWS_WINDOW_CONTROLS_HEIGHT),
+            );
+            assert_eq!(buttons, Some(expected), "maximized: {maximized}");
+            assert_eq!(expected.height(), height);
         }
     }
 }
