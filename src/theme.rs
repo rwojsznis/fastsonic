@@ -172,16 +172,22 @@ pub fn regular(size: f32) -> egui::FontId {
     egui::FontId::new(size, egui::FontFamily::Proportional)
 }
 
+/// The weights' families, made once: text asks for them every frame, and
+/// a clone costs a reference count where a new name costs an allocation.
+static WEIGHTS: std::sync::LazyLock<[egui::FontFamily; 3]> = std::sync::LazyLock::new(|| {
+    [INTER_MEDIUM, INTER_SEMIBOLD, INTER_BOLD].map(|name| egui::FontFamily::Name(name.into()))
+});
+
 pub fn medium(size: f32) -> egui::FontId {
-    egui::FontId::new(size, egui::FontFamily::Name(INTER_MEDIUM.into()))
+    egui::FontId::new(size, WEIGHTS[0].clone())
 }
 
 pub fn semibold(size: f32) -> egui::FontId {
-    egui::FontId::new(size, egui::FontFamily::Name(INTER_SEMIBOLD.into()))
+    egui::FontId::new(size, WEIGHTS[1].clone())
 }
 
 pub fn bold(size: f32) -> egui::FontId {
-    egui::FontId::new(size, egui::FontFamily::Name(INTER_BOLD.into()))
+    egui::FontId::new(size, WEIGHTS[2].clone())
 }
 
 /// Install fonts, icons, and the base style once.
@@ -1146,6 +1152,26 @@ mod tests {
         assert_ne!(hover, Color32::WHITE);
         assert_eq!((hover.r(), hover.g()), (0xff, 0x00), "{hover:?}");
         assert!(hover.b() >= 0x3c && hover.b() < 0x50, "{hover:?}");
+    }
+
+    /// Each weight names its family, and asking again shares the name
+    /// rather than allocating it: text asks every frame.
+    #[test]
+    fn each_weight_has_one_family() {
+        assert_eq!(regular(12.0).family, egui::FontFamily::Proportional);
+        for (weight, name) in [
+            (medium as fn(f32) -> egui::FontId, INTER_MEDIUM),
+            (semibold, INTER_SEMIBOLD),
+            (bold, INTER_BOLD),
+        ] {
+            let (egui::FontFamily::Name(first), egui::FontFamily::Name(again)) =
+                (weight(12.0).family, weight(20.0).family)
+            else {
+                panic!("{name} draws with a named family");
+            };
+            assert_eq!(&*first, name);
+            assert!(std::sync::Arc::ptr_eq(&first, &again), "{name}");
+        }
     }
 
     /// The sign-in card and About draw the packaged icon, which has to be
