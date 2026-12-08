@@ -57,8 +57,10 @@ Apple developer account running.
   Night and others) are put there on first start, as files to use, change or
   delete. With Follow system, one palette for light mode and one for dark
   mode switch with the system.
-- System font fallbacks for titles in scripts Inter does not cover, and for
-  the styled, circled and Javanese letters people put in names; Arabic is
+- System font fallbacks for titles in scripts Inter does not cover, among
+  them Tibetan, Mongolian, N'Ko, Tai Le, Limbu and the other scripts people
+  write names in, and for the styled, circled and Javanese letters people
+  put in names; Arabic is
   enlarged to read as large as the Latin text around it, and Windows prefers
   its interface fonts for Arabic, Hebrew, Thai, and Indic scripts. A
   variable fallback font is drawn at regular weight, so Chinese, Japanese
