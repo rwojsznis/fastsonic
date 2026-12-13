@@ -4833,7 +4833,10 @@ mod tests {
             dropped_files: vec![Arc::new(DropImage(path.clone()))],
             ..Default::default()
         };
-        let _ = ctx.run_ui(input, |ui| app.frame_ui(ui));
+        // Make the drop frame carry an upload even if the preview isn't ready yet.
+        let _cover = ctx.load_texture("cover", egui::ColorImage::example(), Default::default());
+        let mut output = ctx.run_ui(input, |ui| app.frame_ui(ui));
+        output.textures_delta.clear();
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         while matches!(&app.dialog, Some(Dialog::EditPlaylist(editor)) if editor.choosing) {
             assert!(Instant::now() < deadline, "waiting for a local preview");
