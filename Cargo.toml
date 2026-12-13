@@ -55,6 +55,8 @@ harfrust = "0.12.0"
 # resize it, and that can be WebP; without it every size of such a cover
 # fails to decode and the placeholder is drawn.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "bmp", "webp", "gif"] }
+# The native playlist cover picker, including the desktop portal on Linux.
+rfd = "0.18"
 # Inflating the zip a Winamp skin comes as (src/skin/zip.rs). Already
 # compiled for reqwest's gzip support, so this adds no code to the build.
 flate2 = "1"
@@ -99,7 +101,7 @@ cpal = "0.16"
 # Roots now come from
 # rustls-platform-verifier, which asks the operating system rather than
 # reading its trust store.
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "query", "form", "gzip", "http2", "blocking"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "query", "form", "multipart", "gzip", "http2", "blocking"] }
 # Named directly only to pick the crypto provider reqwest no longer picks.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 # `fs` is used by the playlist cache in `backend.rs`. On Linux the

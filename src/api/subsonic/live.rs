@@ -753,6 +753,37 @@ fn credentials_from_env() -> (String, String, String) {
 
 #[tokio::test]
 #[ignore = "needs migration/devserver"]
+async fn playlist_cover_upload_and_removal() {
+    let (server, user, password) = credentials_from_env();
+    let native = native();
+    let login = native
+        .sign_in(&server, &user, &password, &Default::default())
+        .await
+        .unwrap();
+    native.set_session(Some(login.session));
+    let client = client();
+    client.set_credentials(Some(login.credentials));
+    let name = format!("{TEST_PLAYLIST_PREFIX}cover");
+    remove_test_playlists(&client, &name).await;
+    let playlist = client.create_playlist(&name, false, "").await.unwrap();
+    let id = &playlist.id;
+    let mut image = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(32, 32)
+        .write_to(&mut image, image::ImageFormat::Png)
+        .unwrap();
+    assert_eq!(native.playlist_cover(id).await.unwrap(), Some(false));
+    native
+        .set_playlist_cover(id, Some(image.get_ref()))
+        .await
+        .unwrap();
+    assert_eq!(native.playlist_cover(id).await.unwrap(), Some(true));
+    native.set_playlist_cover(id, None).await.unwrap();
+    assert_eq!(native.playlist_cover(id).await.unwrap(), Some(false));
+    client.delete_playlist(id).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs migration/devserver"]
 async fn signing_in_yields_a_credential_that_is_not_the_password() {
     // The identity D10 rests on: the pair /auth/login hands back is exactly
     // md5(password + salt), and it authenticates /rest/ on its own.

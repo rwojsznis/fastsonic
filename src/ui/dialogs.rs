@@ -3,7 +3,7 @@
 use egui::{Align, CornerRadius, Frame, Layout, Margin, Stroke};
 
 use crate::app::App;
-use crate::model::{Action, Dialog};
+use crate::model::{Action, CoverChange, Dialog, Loadable, PlaylistEditor};
 use crate::theme;
 
 pub fn show(app: &mut App, ctx: &egui::Context) {
@@ -34,12 +34,15 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             80
         }))
         .show(ctx, |ui| {
-            ui.set_width(420.0);
+            let cover = matches!(&dialog, Dialog::EditPlaylist(editor)
+                if !matches!(editor.uploaded, Loadable::NotLoaded));
+            let room = ctx.content_rect().width() - 64.0;
+            ui.set_width(if cover { 510.0_f32.min(room) } else { 420.0 });
             match dialog {
                 // Drawn by cover_art above.
                 Dialog::CoverArt { .. } => {}
                 Dialog::CreatePlaylist { .. } => create_playlist(app, ui),
-                Dialog::EditPlaylist { .. } => edit_playlist(app, ui),
+                Dialog::EditPlaylist(_) => edit_playlist(app, ui),
                 Dialog::ConfirmDeletePlaylist { id, name, owned } => {
                     theme::text(
                         ui,
@@ -289,20 +292,209 @@ fn create_playlist(app: &mut App, ui: &mut egui::Ui) {
 
 fn edit_playlist(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
-    let busy = app.playlist_busy;
-    let Some(Dialog::EditPlaylist {
-        id,
+    let Some(Dialog::EditPlaylist(editor)) = &mut app.dialog else {
+        return;
+    };
+    let busy = app.playlist_busy || editor.saving;
+    theme::text(ui, "Edit details", theme::bold(20.0), palette.text);
+    ui.add_space(12.0);
+    ui.add_enabled_ui(!busy, |ui| {
+        if matches!(editor.uploaded, Loadable::NotLoaded) {
+            edit_fields(ui, &palette, editor);
+        } else {
+            let width = ui.available_width();
+            let side = (width - 264.0).clamp(128.0, 148.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, 0.0),
+                Layout::left_to_right(Align::Min),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 20.0;
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(side, 0.0),
+                        Layout::top_down(Align::Center),
+                        |ui| {
+                            ui.set_width(side);
+                            cover_editor(ui, &palette, editor, app.backend.art(), &mut app.actions);
+                        },
+                    );
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        edit_fields(ui, &palette, editor);
+                    });
+                },
+            );
+        }
+    });
+    if let Some(error) = &editor.error {
+        ui.add_space(8.0);
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(error)
+                    .font(theme::regular(13.0))
+                    .color(palette.danger),
+            )
+            .wrap(),
+        );
+    }
+    ui.add_space(20.0);
+    buttons(ui, |ui| {
+        if busy {
+            theme::spinner(ui, 18.0, palette.accent);
+        } else {
+            let save = if editor.error.is_some() && !matches!(editor.change, CoverChange::Unchanged)
+            {
+                "Retry"
+            } else {
+                "Save"
+            };
+            let ready = !editor.choosing && !editor.name.trim().is_empty();
+            if ui
+                .add_enabled_ui(ready, |ui| theme::pill_button(ui, &palette, save, true))
+                .inner
+                .clicked()
+            {
+                app.actions.push(Action::UpdatePlaylist);
+            }
+            if theme::pill_button(ui, &palette, "Cancel", false).clicked() {
+                app.actions.push(Action::CloseDialog);
+            }
+        }
+        let status = match editor.change {
+            CoverChange::UseDefault => "Use default on save",
+            CoverChange::Upload(_) => "New cover selected",
+            CoverChange::Unchanged => "",
+        };
+        if !status.is_empty() {
+            theme::text(ui, status, theme::regular(12.0), palette.secondary);
+        }
+    });
+}
+
+fn cover_editor(
+    ui: &mut egui::Ui,
+    palette: &theme::Palette,
+    editor: &PlaylistEditor,
+    art: &crate::images::ArtLoader,
+    actions: &mut Vec<Action>,
+) {
+    use super::widgets;
+    use crate::theme::Icon;
+    let ready = editor.uploaded.get().is_some() && !editor.choosing && ui.is_enabled();
+    let side = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(
+        egui::Vec2::splat(side),
+        if ready {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    match &editor.change {
+        CoverChange::Upload(upload) => widgets::paint_cover_texture(
+            ui,
+            egui::load::SizedTexture::from_handle(&upload.preview),
+            rect,
+            CornerRadius::same(7),
+        ),
+        CoverChange::UseDefault => {
+            widgets::paint_cover(ui, palette, None, rect, 7.0, Icon::Music, None)
+        }
+        CoverChange::Unchanged => widgets::paint_cover(
+            ui,
+            palette,
+            crate::api::models::pick_image(&editor.original.images, 300),
+            rect,
+            7.0,
+            Icon::Music,
+            Some(art),
+        ),
+    }
+    if ready {
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Choose playlist cover")
+        });
+        theme::focus_ring(ui, &response);
+        if response.clicked() {
+            actions.push(Action::ChoosePlaylistCover(None));
+        }
+        if response.hovered() {
+            let (dragging, dropped) = ui.input(|input| {
+                (
+                    !input.raw.hovered_files.is_empty(),
+                    input
+                        .raw
+                        .dropped_files
+                        .first()
+                        .map(|file| file.path().to_path_buf()),
+                )
+            });
+            if dragging {
+                ui.painter().rect_stroke(
+                    rect,
+                    7.0,
+                    Stroke::new(2.0, palette.accent),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            if let Some(path) = dropped {
+                actions.push(Action::ChoosePlaylistCover(Some(path)));
+            }
+        }
+        response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Choose or drop a JPEG, PNG, WebP or GIF");
+    }
+    ui.add_space(4.0);
+    match &editor.uploaded {
+        Loadable::Failed(message) => {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(message)
+                        .font(theme::regular(13.0))
+                        .color(palette.secondary),
+                )
+                .wrap(),
+            );
+        }
+        Loadable::Loaded(uploaded) if !editor.choosing => {
+            let change = egui::Button::image_and_text(
+                Icon::Pencil.image(palette.text, 14.0),
+                egui::RichText::new("Change cover…")
+                    .font(theme::semibold(13.0))
+                    .color(palette.text),
+            )
+            .frame(false);
+            if ui.add(change).clicked() {
+                actions.push(Action::ChoosePlaylistCover(None));
+            }
+            let pending = !matches!(editor.change, CoverChange::Unchanged);
+            if (*uploaded || pending)
+                && theme::link(
+                    ui,
+                    if pending { "Undo" } else { "Use default" },
+                    theme::regular(13.0),
+                    palette.secondary,
+                )
+                .clicked()
+            {
+                actions.push(Action::ResetPlaylistCover);
+            }
+        }
+        _ => {
+            theme::spinner(ui, 18.0, palette.accent);
+        }
+    }
+}
+
+fn edit_fields(ui: &mut egui::Ui, palette: &theme::Palette, editor: &mut PlaylistEditor) {
+    let PlaylistEditor {
         name,
         description,
         public,
-    }) = &mut app.dialog
-    else {
-        return;
-    };
-    theme::text(ui, "Edit details", theme::bold(20.0), palette.text);
-    ui.add_space(12.0);
+        ..
+    } = editor;
     theme::text(ui, "Name", theme::medium(13.0), palette.secondary);
-    text_field(ui, &palette, "edit-name", name, "Playlist name", true);
+    text_field(ui, palette, "edit-name", name, "Playlist name", true);
     ui.add_space(10.0);
     theme::text(ui, "Description", theme::medium(13.0), palette.secondary);
     Frame::new()
@@ -323,30 +515,8 @@ fn edit_playlist(app: &mut App, ui: &mut egui::Ui) {
         });
     ui.add_space(10.0);
     ui.horizontal(|ui| {
-        super::widgets::switch(ui, &palette, "Public playlist", public);
+        super::widgets::switch(ui, palette, "Public playlist", public);
         theme::text(ui, "Public playlist", theme::regular(14.0), palette.text);
-    });
-    ui.add_space(20.0);
-    let id = id.clone();
-    let name_value = name.trim().to_string();
-    let description_value = description.trim().to_string();
-    let public_value = *public;
-    buttons(ui, |ui| {
-        if busy {
-            theme::spinner(ui, 18.0, palette.accent);
-        } else {
-            if theme::pill_button(ui, &palette, "Save", true).clicked() && !name_value.is_empty() {
-                app.actions.push(Action::UpdatePlaylist {
-                    id: id.clone(),
-                    name: name_value.clone(),
-                    description: description_value.clone(),
-                    public: public_value,
-                });
-            }
-            if theme::pill_button(ui, &palette, "Cancel", false).clicked() {
-                app.actions.push(Action::CloseDialog);
-            }
-        }
     });
 }
 

@@ -26,7 +26,8 @@ use crate::api::subsonic::{
     ServerHeaders, SubsonicClient, auth::normalize_server, convert,
 };
 use crate::engine::{Engine, EngineConfig, EngineEvent, LocalState, PlayerCommand, QueueSnapshot};
-use crate::images::ArtLoader;
+use crate::images::{ArtLoader, CoverUpload};
+use crate::model::CoverChange;
 use crate::paths::AppDirs;
 
 pub type ApiResult<T> = Result<T, ApiError>;
@@ -162,11 +163,18 @@ pub enum ApiRequest {
         public: bool,
         description: String,
     },
+    PlaylistCover {
+        id: String,
+        generation: u64,
+    },
     UpdatePlaylist {
         id: String,
+        generation: u64,
+        previous_cover: Option<String>,
         name: Option<String>,
         description: Option<String>,
         public: Option<bool>,
+        cover: CoverChange,
     },
     AddToPlaylist {
         playlist_id: String,
@@ -282,6 +290,12 @@ impl ApiRequest {
 }
 
 #[derive(Debug)]
+pub enum PlaylistUpdateError {
+    Details(ApiError),
+    Cover(NativeError),
+}
+
+#[derive(Debug)]
 pub enum ApiResponse {
     Me(ApiResult<User>),
     RecentlyPlayed {
@@ -327,9 +341,13 @@ pub enum ApiResponse {
         result: ApiResult<Page<PlaylistItem>>,
     },
     PlaylistCreated(ApiResult<Playlist>),
+    PlaylistCover {
+        generation: u64,
+        result: Result<Option<bool>, NativeError>,
+    },
     PlaylistUpdated {
-        id: String,
-        result: ApiResult<()>,
+        generation: u64,
+        result: Result<Option<Playlist>, PlaylistUpdateError>,
     },
     PlaylistItemsChanged {
         id: String,
@@ -430,6 +448,11 @@ pub enum Command {
     RestartEngine(EngineConfig),
     Player(PlayerCommand),
     Api(ApiRequest),
+    ChoosePlaylistCover {
+        ctx: egui::Context,
+        generation: u64,
+        path: Option<std::path::PathBuf>,
+    },
     Accent {
         url: String,
     },
@@ -495,6 +518,10 @@ pub enum Event {
     /// web API to ask, so this is the only source (P3.3).
     Queue(Box<QueueSnapshot>),
     Api(Box<ApiResponse>),
+    PlaylistCoverChosen {
+        generation: u64,
+        result: Result<Option<CoverUpload>, String>,
+    },
     /// The colours drawn from a cover, the accent first, for the
     /// visualizer: none when it has none to give, so nothing asks again, or
     /// why it could not be read for now.
@@ -540,6 +567,7 @@ pub enum Event {
     KnownServer {
         server: String,
         username: String,
+        navidrome: bool,
         headers: ServerHeaders,
         account: String,
     },
@@ -725,6 +753,7 @@ impl Backend {
             && !matches!(
                 command,
                 Command::Accent { .. }
+                    | Command::ChoosePlaylistCover { .. }
                     | Command::MeasureStorage { .. }
                     | Command::ClearAudioCache(_)
                     | Command::Shutdown
@@ -876,6 +905,25 @@ impl Worker {
                     )),
                 },
                 Command::Api(request) => self.dispatch(request),
+                Command::ChoosePlaylistCover {
+                    ctx,
+                    generation,
+                    path,
+                } => {
+                    let events = self.events.clone();
+                    let waker = self.waker.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let path = path.or_else(|| {
+                            rfd::FileDialog::new()
+                                .set_title("Choose playlist cover")
+                                .add_filter("Images", &["jpg", "jpeg", "png", "webp", "gif"])
+                                .pick_file()
+                        });
+                        let result = path.map(|path| CoverUpload::read(&ctx, &path)).transpose();
+                        let _ = events.send(Event::PlaylistCoverChosen { generation, result });
+                        waker.wake();
+                    });
+                }
                 Command::Accent { url } => self.accent(url),
                 Command::SignedIn(outcome) => self.on_signed_in(*outcome),
                 Command::Scrobble(reports) => self.scrobble(reports),
@@ -953,6 +1001,7 @@ impl Worker {
         self.emit(Event::KnownServer {
             server: stored.credentials.server.clone(),
             username: stored.credentials.username.clone(),
+            navidrome: stored.session.is_some(),
             headers: stored.credentials.headers.clone(),
             account: account_key(&stored.credentials),
         });
@@ -966,12 +1015,7 @@ impl Worker {
         tokio::spawn(async move {
             match client.me().await {
                 Ok(user) => {
-                    let _ = commands.send(Command::SignedIn(Box::new(SignInOutcome {
-                        credentials: client.credentials().unwrap_or_default(),
-                        session: None,
-                        user,
-                        error: None,
-                    })));
+                    let _ = commands.send(Command::SignedIn(Box::new(stored.restored(user))));
                 }
                 Err(error) => {
                     let _ = events.send(Event::Auth(AuthStatus::Failed(error.to_string())));
@@ -1125,6 +1169,7 @@ impl Worker {
         self.emit(Event::KnownServer {
             server: stored.credentials.server.clone(),
             username: stored.credentials.username.clone(),
+            navidrome: stored.session.is_some(),
             headers: stored.credentials.headers.clone(),
             account: account_key(&stored.credentials),
         });
@@ -1342,6 +1387,14 @@ impl Worker {
     // ---- api ----------------------------------------------------------------
 
     fn dispatch(&self, request: ApiRequest) {
+        let replace = match &request {
+            ApiRequest::UpdatePlaylist {
+                previous_cover: Some(url),
+                cover,
+                ..
+            } if !matches!(cover, CoverChange::Unchanged) => Some((self.art.clone(), url.clone())),
+            _ => None,
+        };
         let client = Arc::clone(&self.client);
         let native = Arc::clone(&self.native);
         let background_api = Arc::clone(&self.background_api);
@@ -1357,6 +1410,25 @@ impl Worker {
             let Some(response) = handle(&client, &native, request).await else {
                 return;
             };
+            if let Some((art, url)) = replace
+                && let ApiResponse::PlaylistUpdated {
+                    result: Ok(fresh), ..
+                } = &response
+                && fresh
+                    .as_ref()
+                    .is_none_or(|p| pick_image(&p.images, 64) == Some(&url))
+            {
+                let ctx = waker
+                    .0
+                    .ctx
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    art.invalidate_cover(ctx.as_ref(), &url);
+                })
+                .await;
+            }
             if let ApiResponse::Me(Err(error)) = &response
                 && error.is_auth()
             {
@@ -1511,16 +1583,42 @@ async fn handle(
             result: client.delete_playlist(&id).await,
             id,
         },
+        ApiRequest::PlaylistCover { id, generation } => ApiResponse::PlaylistCover {
+            generation,
+            result: native.playlist_cover(&id).await,
+        },
         ApiRequest::UpdatePlaylist {
             id,
+            generation,
             name,
             description,
             public,
+            cover,
+            ..
         } => ApiResponse::PlaylistUpdated {
-            result: client
-                .update_playlist(&id, name.as_deref(), description.as_deref(), public)
-                .await,
-            id,
+            generation,
+            result: async {
+                if name.is_some() || description.is_some() || public.is_some() {
+                    client
+                        .update_playlist(&id, name.as_deref(), description.as_deref(), public)
+                        .await
+                        .map_err(PlaylistUpdateError::Details)?;
+                }
+                if !matches!(cover, CoverChange::Unchanged) {
+                    let image = match &cover {
+                        CoverChange::Upload(upload) => Some(upload.bytes.as_ref()),
+                        _ => None,
+                    };
+                    native
+                        .set_playlist_cover(&id, image)
+                        .await
+                        .map_err(PlaylistUpdateError::Cover)?;
+                }
+                // The playlist's new coverArt ID versions every cached size.
+                // A failed refresh must never cause a successful write to be retried.
+                Ok(client.playlist(&id).await.ok())
+            }
+            .await,
         },
         ApiRequest::AddToPlaylist {
             playlist_id,
@@ -1794,6 +1892,16 @@ struct StoredSession {
 }
 
 impl StoredSession {
+    /// Validating the Subsonic pair at startup does not replace the JWT.
+    fn restored(self, user: User) -> SignInOutcome {
+        SignInOutcome {
+            credentials: self.credentials,
+            session: self.session,
+            user,
+            error: None,
+        }
+    }
+
     fn load(path: &std::path::Path) -> Option<Self> {
         let text = std::fs::read_to_string(path).ok()?;
         let stored: Self = serde_json::from_str(&text).ok()?;
@@ -1917,6 +2025,20 @@ mod tests {
                 .is_none()
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reconnecting_with_the_stored_pair_keeps_the_native_session_for_covers() {
+        let session = NativeSession {
+            server: "https://a.example".into(),
+            token: "jwt".into(),
+        };
+        let stored = StoredSession {
+            credentials: Credentials::from_pair(&session.server, "me", "s", "t"),
+            session: Some(session.clone()),
+        };
+        let outcome = stored.restored(User::default());
+        assert_eq!(outcome.session, Some(session));
     }
 
     #[test]

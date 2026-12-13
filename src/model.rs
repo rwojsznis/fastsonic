@@ -609,6 +609,9 @@ pub struct SearchState {
 #[derive(Default)]
 pub struct PlaylistPage {
     pub generation: u64,
+    /// A details read from this generation predates the last save. Rows
+    /// of the same generation can still arrive and belong to this page.
+    pub details_saved_at: Option<u64>,
     pub playlist: Loadable<Playlist>,
     pub items: PagedList<PlaylistItem>,
     pub filter: String,
@@ -787,6 +790,51 @@ pub struct DragEntry {
     pub image: Option<String>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub enum CoverChange {
+    #[default]
+    Unchanged,
+    Upload(crate::images::CoverUpload),
+    UseDefault,
+}
+
+#[derive(Clone, Debug)]
+pub struct PlaylistEditor {
+    pub generation: u64,
+    pub original: Arc<Playlist>,
+    pub name: String,
+    pub description: String,
+    pub public: bool,
+    /// Only servers with a native session are asked. A loaded value
+    /// distinguishes a custom cover from the server's default artwork.
+    pub uploaded: Loadable<bool>,
+    pub change: CoverChange,
+    pub choosing: bool,
+    pub saving: bool,
+    pub error: Option<String>,
+}
+
+impl PlaylistEditor {
+    pub fn new(playlist: &Playlist) -> Self {
+        Self {
+            generation: 0,
+            original: Arc::new(playlist.clone()),
+            name: playlist.name.clone(),
+            description: playlist
+                .description
+                .as_deref()
+                .map(crate::util::strip_html)
+                .unwrap_or_default(),
+            public: playlist.public.unwrap_or_default(),
+            uploaded: Loadable::NotLoaded,
+            change: CoverChange::Unchanged,
+            choosing: false,
+            saving: false,
+            error: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Dialog {
     /// A page's header cover, enlarged. Clicking anywhere or Esc closes it.
@@ -803,12 +851,7 @@ pub enum Dialog {
         public: bool,
         add_uris: Vec<String>,
     },
-    EditPlaylist {
-        id: String,
-        name: String,
-        description: String,
-        public: bool,
-    },
+    EditPlaylist(Box<PlaylistEditor>),
     ConfirmDeletePlaylist {
         id: String,
         name: String,
@@ -978,12 +1021,9 @@ pub enum Action {
         public: bool,
         add_uris: Vec<String>,
     },
-    UpdatePlaylist {
-        id: String,
-        name: String,
-        description: String,
-        public: bool,
-    },
+    ChoosePlaylistCover(Option<std::path::PathBuf>),
+    ResetPlaylistCover,
+    UpdatePlaylist,
     DeletePlaylist(String),
     /// Empty Next up of its queued songs, keeping the context's own.
     ClearQueue,

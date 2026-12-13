@@ -84,6 +84,17 @@ pub(super) fn paint_cover_with_thumbnail(
     let loaded = sources.requested.is_some_and(|url| {
         paint_cover_url(ui, at(url), art, Asked::ForThePixels)
             || paint_nearest_copy(ui, at(url), art)
+            || art
+                .and_then(|art| art.upload_preview(url))
+                .is_some_and(|texture| {
+                    paint_cover_texture(
+                        ui,
+                        egui::load::SizedTexture::from_handle(&texture),
+                        rect,
+                        corner,
+                    );
+                    true
+                })
     }) || sources
         .previous
         .is_some_and(|url| paint_ready_cover_url(ui, at(url), art))
@@ -319,7 +330,7 @@ fn paint_cover_url(
 }
 
 /// Fills `rect` with `texture`, cropped to its centre.
-fn paint_cover_texture(
+pub(super) fn paint_cover_texture(
     ui: &Ui,
     texture: egui::load::SizedTexture,
     rect: Rect,
@@ -1365,16 +1376,10 @@ pub fn context_menu_items(
     }
     if let Some(playlist) = owned_playlist {
         if menu_item(ui, &palette, Some(Icon::Pencil), "Edit details") {
-            app.actions.push(Action::ShowDialog(Dialog::EditPlaylist {
-                id: playlist.id.clone(),
-                name: playlist.name.clone(),
-                description: playlist
-                    .description
-                    .clone()
-                    .map(|d| util::strip_html(&d))
-                    .unwrap_or_default(),
-                public: playlist.public.unwrap_or(false),
-            }));
+            app.actions
+                .push(Action::ShowDialog(Dialog::EditPlaylist(Box::new(
+                    crate::model::PlaylistEditor::new(playlist),
+                ))));
         }
         if menu_item(ui, &palette, Some(Icon::Trash), "Delete") {
             app.actions

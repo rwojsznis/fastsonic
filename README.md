@@ -26,6 +26,8 @@ Apple developer account running.
   order. Liked Songs moves among the pins, or out of them, like any playlist.
   **By You** narrows the playlists to the ones your account owns. Show the
   Library as a list or as a responsive grid of cover cards.
+- On Navidrome, open **Edit details** on a playlist you own to
+  [choose a custom cover or restore the default](docs/_guide/using-fastsonic.md#playlist-covers).
 - In-process playback of the formats in your library, including FLAC, MP3,
   AAC/ALAC, Vorbis, Opus, WAV, and AIFF, with the playing song's format named
   in the player bar; gapless transitions and byte-range seeking.
