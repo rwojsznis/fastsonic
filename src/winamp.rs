@@ -647,6 +647,15 @@ impl WinampState {
         }
     }
 
+    /// Let a test choose the frame when the shipped skins arrive.
+    #[cfg(test)]
+    pub(crate) fn defer_skin_listing(&mut self) -> impl FnOnce() + use<> {
+        let (sender, receiver) = mpsc::channel();
+        self.choices_listed = Some(Instant::now());
+        self.listing = Some(receiver);
+        move || sender.send(with_shipped_skins(Vec::new())).unwrap()
+    }
+
     /// Takes a finished listing, if there is one.
     pub fn poll_choices(&mut self) {
         let Some(receiver) = self.listing.as_ref() else {

@@ -217,7 +217,9 @@ fn skin_part(
         theme::text(ui, title, theme::bold(18.0), palette.text);
     });
     ui.add_space(6.0);
-    add_contents(ui);
+    // The skin list can arrive between a screen reader finding a switch
+    // and activating it. Keep the grid's widget count out of later rows' IDs.
+    ui.scope(add_contents);
     ui.add_space(14.0);
 }
 

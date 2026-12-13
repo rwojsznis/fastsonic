@@ -74,7 +74,8 @@ Apple developer account running.
 - A Winamp mini player for classic `.wsz` skins and Windows Media Player
   `.wmz` skins, two of them Fastsonic's own, spectrum analyser, oscilloscope, equalizer, and playlist; the
   analyser and oscilloscope keep moving in the rolled-up title bar, and on
-  Windows and X11 it can leave the taskbar.
+  Windows and X11 you can hide its taskbar button in
+  [Settings > Mini player](docs/_guide/winamp.md#skins-and-window-size).
 - A projectM-powered MilkDrop window with optional preset packs.
 - Native window behaviour: on macOS, double-clicking the top bar does what
   Desktop & Dock asks (Fill, Zoom, Minimize or nothing); on Windows and
