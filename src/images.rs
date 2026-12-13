@@ -202,6 +202,9 @@ struct Inner {
 #[derive(Clone)]
 pub struct ArtLoader {
     inner: Arc<Inner>,
+    /// The last upload stands in for the new cover until its first
+    /// server rendition arrives. A single preview bounds the GPU cost.
+    upload: Arc<Mutex<Option<(String, egui::TextureHandle)>>>,
 }
 
 impl ArtLoader {
@@ -213,6 +216,7 @@ impl ArtLoader {
     ) -> Self {
         let _ = std::fs::create_dir_all(&cache_dir);
         Self {
+            upload: Arc::default(),
             inner: Arc::new(Inner {
                 entries: Mutex::new(HashMap::new()),
                 textures: Mutex::new(HashMap::new()),
@@ -229,11 +233,49 @@ impl ArtLoader {
     /// The credential cover-art requests are built with. Set at sign-in and
     /// cleared at sign-out, like the one the API client holds.
     pub fn set_credentials(&self, credentials: Option<Credentials>) {
+        *self.upload.lock().unwrap_or_else(|p| p.into_inner()) = None;
         *self
             .inner
             .credentials
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = credentials;
+    }
+
+    pub fn show_upload(&self, images: &[crate::api::models::Image], preview: egui::TextureHandle) {
+        *self.upload.lock().unwrap_or_else(|p| p.into_inner()) = images
+            .first()
+            .map(|image| (artwork(&image.url).into_owned(), preview));
+    }
+
+    /// Navidrome can reuse a cover ID for changes in the same second.
+    /// Called off the UI thread, before acknowledging the change.
+    pub fn invalidate_cover(&self, ctx: Option<&egui::Context>, url: &str) {
+        let Some((_, id)) = parse_art_url(url) else {
+            return;
+        };
+        *self.upload.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        for size in crate::api::subsonic::convert::ART_REQUEST_SIZES {
+            let request = art_url(id, size);
+            self.discard(&request);
+            self.forget(&request);
+        }
+        let copies = self
+            .inner
+            .textures
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(artwork(url).as_ref());
+        if let (Some(ctx), Some(copies)) = (ctx, copies) {
+            for uri in copies.keys() {
+                ctx.forget_image(uri);
+            }
+        }
+    }
+
+    pub fn upload_preview(&self, url: &str) -> Option<egui::TextureHandle> {
+        let upload = self.upload.lock().unwrap_or_else(|p| p.into_inner());
+        let (key, preview) = upload.as_ref()?;
+        (artwork(url) == key.as_str()).then(|| preview.clone())
     }
 
     /// The image loader that scales this loader's artwork for painting.
@@ -467,6 +509,7 @@ impl ArtLoader {
     /// Forgets which copies are on the GPU, for a new window whose egui
     /// holds none of them yet: each is then let go of as it is made again.
     pub fn forget_textures(&self) {
+        *self.upload.lock().unwrap_or_else(|p| p.into_inner()) = None;
         self.inner
             .textures
             .lock()
@@ -1314,11 +1357,60 @@ fn blurred_image(image: image::DynamicImage, sigma: f32) -> egui::ColorImage {
     )
 }
 
+/// A selection lives only in the open editor. Save uses the exact bytes
+/// previewed, even if the file has since changed or been moved.
+#[derive(Clone)]
+pub struct CoverUpload {
+    pub bytes: Arc<[u8]>,
+    pub preview: egui::TextureHandle,
+}
+
+impl std::fmt::Debug for CoverUpload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CoverUpload")
+            .field("size", &self.bytes.len())
+            .finish()
+    }
+}
+
+impl CoverUpload {
+    pub fn read(ctx: &egui::Context, path: &Path) -> Result<Self, String> {
+        use image::ImageFormat::{Gif, Jpeg, Png, WebP};
+        use std::io::Read;
+        const LIMIT: u64 = 10_000_000;
+        let mut bytes = Vec::new();
+        if !path.is_file()
+            || std::fs::File::open(path)
+                .and_then(|file| file.take(LIMIT + 1).read_to_end(&mut bytes))
+                .is_err()
+        {
+            return Err("Couldn't read the file. Choose a local image.".into());
+        }
+        if bytes.len() as u64 > LIMIT {
+            return Err("Choose an image smaller than 10 MB.".into());
+        }
+        if !matches!(image::guess_format(&bytes), Ok(Jpeg | Png | WebP | Gif)) {
+            return Err("Choose a JPEG, PNG, WebP or GIF image.".into());
+        }
+        let image = decode_bounded(&bytes)
+            .map_err(|_| "Couldn't preview the image. Try a smaller or different file.")?;
+        let preview = ctx.load_texture("playlist-cover", scaled(image, 448), COVER_TEXTURE);
+        Ok(Self {
+            bytes: bytes.into(),
+            preview,
+        })
+    }
+}
+
 /// Decodes artwork, within the same bounds as every other decode here.
 fn decode(bytes: &[u8]) -> Result<image::DynamicImage, String> {
     if bytes.len() > MAX_ART_BYTES {
         return Err("artwork is too large".to_string());
     }
+    decode_bounded(bytes)
+}
+
+fn decode_bounded(bytes: &[u8]) -> Result<image::DynamicImage, String> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|error| error.to_string())?;
@@ -1591,6 +1683,36 @@ mod tests {
             .write_to(&mut encoded, image::ImageFormat::Png)
             .unwrap();
         std::fs::write(loader.inner.cache_path(uri), encoded.into_inner()).unwrap();
+    }
+
+    #[test]
+    fn replacing_a_playlist_cover_forgets_every_size_of_only_that_cover() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let dir = std::env::temp_dir().join(format!("fastsonic-cover-edit-{}", std::process::id()));
+        let art = local_loader(&runtime, &dir);
+        let ctx = egui::Context::default();
+        let small = art_url("pl-1", 64);
+        let large = art_url("pl-1", 960);
+        let other = art_url("pl-2", 64);
+        for url in [&small, &large, &other] {
+            cached_png(&art, url, [20, 50, 80]);
+            art.note_texture(url, &scaled_uri(url, 64), 64, 64);
+        }
+        let image = CoverUpload::read(&ctx, &art.cached_file(&small).unwrap()).unwrap();
+        art.show_upload(
+            &crate::api::subsonic::convert::art_images_for("pl-1"),
+            image.preview,
+        );
+        assert!(art.upload_preview(&large).is_some());
+        art.invalidate_cover(Some(&ctx), &small);
+        assert!(art.upload_preview(&large).is_none());
+        assert!(!art.has_copy(&large));
+        assert!(art.cached_file(&small).is_none() && art.cached_file(&large).is_none());
+        assert!(art.has_copy(&other) && art.cached_file(&other).is_some());
+        let path = dir.join("bad.png");
+        std::fs::write(&path, "invalid").unwrap();
+        assert!(CoverUpload::read(&ctx, &path).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

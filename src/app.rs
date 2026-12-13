@@ -279,6 +279,7 @@ pub struct App {
     waker: Waker,
 
     pub auth: AuthStatus,
+    pub(crate) navidrome: bool,
     pub user: Option<User>,
     /// Local playback is authorized and the engine is connected.
     pub local_ready: bool,
@@ -710,6 +711,7 @@ impl App {
             custom_themes: theme::custom::Catalog::default(),
             waker: waker.clone(),
             auth: AuthStatus::Starting,
+            navidrome: false,
             user: None,
             local_ready: false,
             local_playback: LocalPlayback::Unavailable,
@@ -1750,7 +1752,8 @@ impl App {
             if self.offline
                 && !matches!(
                     event,
-                    Event::Accent { .. }
+                    Event::PlaylistCoverChosen { .. }
+                        | Event::Accent { .. }
                         | Event::StorageMeasured { .. }
                         | Event::AudioCacheCleared(_)
                 )
@@ -1809,12 +1812,27 @@ impl App {
                     }
                     self.try_adopt_playlist_cache(&id);
                 }
+                Event::PlaylistCoverChosen { generation, result } => {
+                    if let Some(editor) = self.playlist_editor(generation) {
+                        editor.choosing = false;
+                        match result {
+                            Ok(Some(upload)) => {
+                                editor.change = CoverChange::Upload(upload);
+                                editor.error = None;
+                            }
+                            Ok(None) => {}
+                            Err(error) => editor.error = Some(error),
+                        }
+                    }
+                }
                 Event::KnownServer {
+                    navidrome,
                     server,
                     username,
                     headers,
                     account,
                 } => {
+                    self.navidrome = navidrome;
                     self.server = server;
                     self.server_user = username;
                     self.server_headers = headers.to_text();
@@ -1877,6 +1895,7 @@ impl App {
                 self.ensure_loaded(self.page().clone());
             }
             AuthStatus::SignedOut => {
+                self.navidrome = false;
                 self.sign_in_url = None;
                 self.user = None;
                 self.local = LocalState::default();
@@ -1921,6 +1940,9 @@ impl App {
     }
 
     fn reset_data(&mut self) {
+        if matches!(self.dialog, Some(Dialog::EditPlaylist(_))) {
+            self.dialog = None;
+        }
         self.library = Library {
             generation: self.library.generation + 1,
             playlists_generation: self.library.playlists_generation + 1,
@@ -4460,11 +4482,9 @@ impl App {
                 generation,
                 result,
             } => {
-                if self
-                    .playlist_pages
-                    .get(&id)
-                    .is_none_or(|page| page.generation != generation)
-                {
+                if self.playlist_pages.get(&id).is_none_or(|page| {
+                    page.generation != generation || page.details_saved_at == Some(generation)
+                }) {
                     return;
                 }
                 if let Ok(playlist) = &result
@@ -4612,21 +4632,19 @@ impl App {
                     }
                 }
             }
-            ApiResponse::PlaylistUpdated { id, result } => {
-                self.playlist_busy = false;
-                match result {
-                    Ok(()) => {
-                        self.toast("Playlist updated");
-                        self.playlist_pages.remove(&id);
-                        self.load_playlists();
-                        if matches!(self.page(), Page::Playlist(current) if *current == id) {
-                            self.ensure_loaded(Page::Playlist(id));
+            ApiResponse::PlaylistCover { generation, result } => {
+                if let Some(editor) = self.playlist_editor(generation) {
+                    editor.uploaded = match result {
+                        Ok(Some(uploaded)) => Loadable::Loaded(uploaded),
+                        Ok(None) | Err(crate::api::subsonic::NativeError::NotNavidrome) => {
+                            Loadable::NotLoaded
                         }
-                    }
-                    Err(error) => {
-                        self.toast_error(format!("Couldn't update the playlist: {error}"))
-                    }
+                        Err(error) => Loadable::Failed(error.cover_message()),
+                    };
                 }
+            }
+            ApiResponse::PlaylistUpdated { generation, result } => {
+                self.playlist_updated(generation, result);
             }
             ApiResponse::PlaylistItemsChanged {
                 id,
@@ -6038,8 +6056,13 @@ impl App {
                     position: Some(position),
                 });
             }
+            Action::ShowDialog(Dialog::EditPlaylist(editor)) => self.open_playlist_editor(editor),
             Action::ShowDialog(dialog) => self.dialog = Some(dialog),
-            Action::CloseDialog => self.dialog = None,
+            Action::CloseDialog => {
+                if !matches!(&self.dialog, Some(Dialog::EditPlaylist(editor)) if editor.saving) {
+                    self.dialog = None;
+                }
+            }
             Action::CreatePlaylist {
                 name,
                 public,
@@ -6057,37 +6080,35 @@ impl App {
                     description: String::new(),
                 });
             }
-            Action::UpdatePlaylist {
-                id,
-                name,
-                description,
-                public,
-            } => {
-                self.dialog = None;
-                let original = self
-                    .playlist_pages
-                    .get(&id)
-                    .and_then(|page| page.playlist.get())
-                    .or_else(|| {
-                        self.library
-                            .playlists
-                            .get()?
-                            .iter()
-                            .find(|playlist| playlist.id == id)
+            Action::ChoosePlaylistCover(path) => {
+                if let Some(Dialog::EditPlaylist(editor)) = &mut self.dialog
+                    && editor.uploaded.get().is_some()
+                    && !editor.choosing
+                    && !editor.saving
+                {
+                    editor.choosing = true;
+                    self.backend.send(Command::ChoosePlaylistCover {
+                        ctx: ctx.clone(),
+                        generation: editor.generation,
+                        path,
                     });
-                let (name, description, public) =
-                    playlist_changes(original, name, description, public);
-                if name.is_none() && description.is_none() && public.is_none() {
-                    return;
                 }
-                self.playlist_busy = true;
-                self.backend.api(ApiRequest::UpdatePlaylist {
-                    id,
-                    name,
-                    description,
-                    public,
-                });
             }
+            Action::ResetPlaylistCover => {
+                if let Some(Dialog::EditPlaylist(editor)) = &mut self.dialog
+                    && !editor.choosing
+                    && !editor.saving
+                {
+                    editor.change = match editor.change {
+                        CoverChange::Unchanged if editor.uploaded == Loadable::Loaded(true) => {
+                            CoverChange::UseDefault
+                        }
+                        _ => CoverChange::Unchanged,
+                    };
+                    editor.error = None;
+                }
+            }
+            Action::UpdatePlaylist => self.save_playlist_editor(),
             Action::DeletePlaylist(id) => {
                 self.dialog = None;
                 self.saved.remove(&convert::uri(Kind::Playlist, &id));
@@ -8058,11 +8079,140 @@ fn cap_uris_around(uris: &[String], index: u32) -> (Vec<String>, u32) {
     (uris[start..end].to_vec(), index - start as u32)
 }
 
+mod playlist_editor;
 mod radio;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_partial_playlist_save_retries_only_the_cover() {
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+        app.navidrome = true;
+        let ctx = egui::Context::default();
+        let original = Playlist {
+            name: "Mix".into(),
+            public: Some(false),
+            id: "p".into(),
+            description: Some("<b>Loud</b> things".into()),
+            ..Default::default()
+        };
+        app.library.playlists = Loadable::Loaded(vec![original.clone()]);
+        app.playlist_pages.insert(
+            original.id.clone(),
+            PlaylistPage {
+                generation: 1,
+                playlist: Loadable::Loaded(original.clone()),
+                ..Default::default()
+            },
+        );
+        app.open_playlist_editor(Box::new(PlaylistEditor::new(&original)));
+        let generation = app.load_generation;
+        app.handle_api(ApiResponse::PlaylistCover {
+            generation,
+            result: Ok(Some(true)),
+        });
+        app.apply(Action::ResetPlaylistCover, &ctx);
+        app.playlist_editor(generation).unwrap().name = "New mix".into();
+        app.apply(Action::UpdatePlaylist, &ctx);
+        app.apply(Action::CloseDialog, &ctx);
+        assert!(app.playlist_editor(generation).unwrap().saving);
+        assert!(
+            matches!(app.backend.asked_api().last(), Some(ApiRequest::UpdatePlaylist {
+            name: Some(name), description: None, public: None, cover: CoverChange::UseDefault, ..
+        }) if name == "New mix")
+        );
+        app.handle_api(ApiResponse::PlaylistUpdated {
+            generation,
+            result: Err(crate::backend::PlaylistUpdateError::Cover(
+                crate::api::subsonic::NativeError::Network("offline".into()),
+            )),
+        });
+        assert_eq!(app.known_playlist("p").unwrap().name, "New mix");
+        assert!(
+            app.playlist_editor(generation)
+                .unwrap()
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("Details saved")
+        );
+        app.apply(Action::UpdatePlaylist, &ctx);
+        assert!(matches!(
+            app.backend.asked_api().as_slice(),
+            [ApiRequest::UpdatePlaylist {
+                name: None,
+                description: None,
+                public: None,
+                cover: CoverChange::UseDefault,
+                ..
+            }]
+        ));
+        let images = convert::art_images_for("pl-new");
+        app.handle_api(ApiResponse::PlaylistUpdated {
+            generation,
+            result: Ok(Some(Playlist {
+                images: images.clone(),
+                ..original.clone()
+            })),
+        });
+        assert!(app.dialog.is_none());
+        let saved = app.known_playlist("p").unwrap();
+        assert_eq!(saved.name, "New mix");
+        assert_eq!(saved.description.as_deref(), Some("<b>Loud</b> things"));
+        assert_eq!(saved.images, images);
+        app.handle_api(ApiResponse::Playlist {
+            id: "p".into(),
+            generation: 1,
+            result: Ok(original),
+        });
+        assert_eq!(
+            app.playlist_pages["p"].playlist.get().unwrap().images,
+            images
+        );
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn an_old_playlist_editor_cannot_answer_a_new_one() {
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+        let ctx = egui::Context::default();
+        let open = |app: &mut App| {
+            app.open_playlist_editor(Box::new(PlaylistEditor::new(&Playlist::default())));
+            app.load_generation
+        };
+        let generation = open(&mut app);
+        assert!(
+            app.backend.asked_api().is_empty(),
+            "plain Subsonic needs no lookup"
+        );
+        app.apply(Action::CloseDialog, &ctx);
+        app.navidrome = true;
+        let next = open(&mut app);
+        app.handle_api(ApiResponse::PlaylistCover {
+            generation,
+            result: Ok(Some(true)),
+        });
+        app.handle_backend_events(vec![Event::PlaylistCoverChosen {
+            generation,
+            result: Err("a file from the previous editor".into()),
+        }]);
+        let editor = app.playlist_editor(next).unwrap();
+        assert!(editor.uploaded.is_loading());
+        assert!(editor.error.is_none());
+        app.handle_api(ApiResponse::PlaylistCover {
+            generation: next,
+            result: Ok(None),
+        });
+        assert_eq!(
+            app.playlist_editor(next).unwrap().uploaded,
+            Loadable::NotLoaded
+        );
+        app.backend.shutdown();
+    }
 
     #[test]
     fn a_playlist_edit_sends_only_what_changed() {

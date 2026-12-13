@@ -578,6 +578,7 @@ fn history(songs: &[Track]) -> Vec<PlayHistory> {
 pub fn populate(app: &mut App) {
     app.backend.set_offline(true);
     app.offline = true;
+    app.navidrome = true;
     // A demo never reads the real login registration; it shows the row.
     app.autostart.state = Some(crate::autostart::State::Off);
     // Screenshots look the same whatever the desktop prefers; `light` asks
@@ -1037,6 +1038,10 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
                 app.queue_tab = QueueTab::Recents;
             }
             "shortcuts" => app.dialog = Some(Dialog::Shortcuts),
+            "edit-playlist" => {
+                let playlist = app.playlist_pages["pl1"].playlist.get().unwrap();
+                app.open_playlist_editor(Box::new(PlaylistEditor::new(playlist)));
+            }
             "create" => {
                 app.dialog = Some(Dialog::CreatePlaylist {
                     name: "Autumn drives".into(),
@@ -4772,6 +4777,108 @@ mod tests {
         app.backend.shutdown();
     }
 
+    #[test]
+    fn a_playlist_cover_can_be_dropped_previewed_and_undone_before_save() {
+        use egui::accesskit::{Action as AccessibleAction, Role};
+        #[derive(Debug)]
+        struct DropImage(std::path::PathBuf);
+        impl egui::DroppedFile for DropImage {
+            fn path(&self) -> &std::path::Path {
+                &self.0
+            }
+            fn bytes(&self) -> Result<Vec<u8>, String> {
+                std::fs::read(&self.0).map_err(|error| error.to_string())
+            }
+        }
+
+        let (ctx, mut app) = accessible_app("playlist-cover");
+        let playlist = app.playlist_pages["pl1"].playlist.get().unwrap().clone();
+        let open = |app: &mut App| {
+            app.open_playlist_editor(Box::new(PlaylistEditor::new(&playlist)));
+            accessible_frame(&ctx, app, vec![]);
+            accessible_frame(&ctx, app, vec![])
+        };
+        let tree = open(&mut app);
+        let tile = accessible_node(&tree, "Choose playlist cover", Role::Button);
+        accessible_node(&tree, "Change cover…", Role::Button);
+        accessible_node(&tree, "Use default", Role::Link);
+        let bounds = tree
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == tile)
+            .unwrap()
+            .1
+            .bounds()
+            .unwrap();
+        assert_eq!(bounds.width(), bounds.height());
+        let pos = egui::pos2(
+            (bounds.x0 + bounds.x1) as f32 * 0.5,
+            (bounds.y0 + bounds.y1) as f32 * 0.5,
+        );
+        let path = app.dirs.cache.join("chosen.png");
+        image::RgbImage::new(16, 8).save(&path).unwrap();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            events: vec![egui::Event::PointerMoved(pos)],
+            dropped_files: vec![Arc::new(DropImage(path.clone()))],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| app.frame_ui(ui));
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while matches!(&app.dialog, Some(Dialog::EditPlaylist(editor)) if editor.choosing) {
+            assert!(Instant::now() < deadline, "waiting for a local preview");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            app.background_frame(&ctx);
+        }
+        let Some(Dialog::EditPlaylist(editor)) = &app.dialog else {
+            panic!("editor closed")
+        };
+        let CoverChange::Upload(upload) = &editor.change else {
+            panic!("no preview: {editor:?}")
+        };
+        assert_eq!(upload.preview.size(), [16, 8]);
+        assert_eq!(&*upload.bytes, std::fs::read(&path).unwrap());
+        let click = |app: &mut App, label| {
+            let tree = accessible_frame(&ctx, app, vec![]);
+            let link = accessible_node(&tree, label, Role::Link);
+            accessible_frame(
+                &ctx,
+                app,
+                vec![accessible_action(link, AccessibleAction::Click, None)],
+            );
+        };
+        click(&mut app, "Undo");
+        click(&mut app, "Use default");
+        assert!(
+            matches!(&app.dialog, Some(Dialog::EditPlaylist(editor)) if matches!(editor.change, CoverChange::UseDefault))
+        );
+        accessible_frame(
+            &ctx,
+            &mut app,
+            vec![keyboard(egui::Key::Escape, egui::Modifiers::NONE)],
+        );
+        assert!(app.dialog.is_none());
+        assert!(
+            !app.backend.asked_api().iter().any(|request| matches!(
+                request,
+                crate::backend::ApiRequest::UpdatePlaylist { .. }
+            ))
+        );
+        app.navidrome = false;
+        let tree = open(&mut app);
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Change cover…"))
+        );
+        accessible_node(&tree, "Save", Role::Button);
+        app.backend.shutdown();
+    }
+
     /// Playlist forms stay sized to their content after the shared modal
     /// area has shown a taller dialog, even on a tall window.
     #[test]
@@ -4796,12 +4903,12 @@ mod tests {
                     app.dialog = None;
                     run(&mut app);
                     app.dialog = Some(if edit {
-                        Dialog::EditPlaylist {
-                            id: "pl1".into(),
-                            name: "Long Way Home".into(),
-                            description: "Songs for the road".into(),
-                            public: false,
-                        }
+                        let mut editor =
+                            PlaylistEditor::new(app.playlist_pages["pl1"].playlist.get().unwrap());
+                        editor.name = "Long Way Home".into();
+                        editor.description = "Songs for the road".into();
+                        editor.uploaded = Loadable::Loaded(true);
+                        Dialog::EditPlaylist(Box::new(editor))
                     } else {
                         Dialog::CreatePlaylist {
                             name: "Road trip".into(),
@@ -5478,12 +5585,9 @@ mod tests {
                 public: true,
                 add_uris: vec![],
             },
-            Dialog::EditPlaylist {
-                id: "pl1".into(),
-                name: "x".into(),
-                description: String::new(),
-                public: false,
-            },
+            Dialog::EditPlaylist(Box::new(PlaylistEditor::new(
+                app.playlist_pages["pl1"].playlist.get().unwrap(),
+            ))),
             Dialog::ConfirmDeletePlaylist {
                 id: "pl1".into(),
                 name: "x".into(),

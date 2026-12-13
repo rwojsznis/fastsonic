@@ -275,6 +275,13 @@ pub(crate) mod tests {
 
     impl Listener {
         pub(crate) fn new(host: &str, answer: impl Fn(&str) -> String + Send + 'static) -> Self {
+            Self::with_body(host, move |head, _| answer(head))
+        }
+
+        pub(crate) fn with_body(
+            host: &str,
+            answer: impl Fn(&str, &[u8]) -> String + Send + 'static,
+        ) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let base = format!("http://{host}:{}", listener.local_addr().unwrap().port());
             let heads: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -295,8 +302,9 @@ pub(crate) mod tests {
                         .find_map(|line| line.strip_prefix("content-length:"))
                         .and_then(|value| value.trim().parse::<usize>().ok())
                         .unwrap_or(0);
-                    let _ = stream.read_exact(&mut vec![0; length]);
-                    let reply = answer(&head);
+                    let mut body = vec![0; length];
+                    let _ = stream.read_exact(&mut body);
+                    let reply = answer(&head, &body);
                     seen.lock().unwrap().push(head);
                     let _ = stream.write_all(reply.as_bytes());
                 }

@@ -13,7 +13,7 @@ username and password. The response contains two different credentials:
   Fastsonic stores this pair and never stores the password. The pair is still
   password-equivalent for that server and must be kept private.
 - A Navidrome JWT used only by the small native-API module. It supplies
-  personalisation that Subsonic cannot, and normally expires after 24 hours.
+  personalisation and playlist cover editing, and normally expires after 24 hours.
   Navidrome administrators can change that period with `ND_SESSIONTIMEOUT`.
 
 The salted token continues to provide library browsing and playback after the
@@ -80,6 +80,17 @@ roaming, or over its data limit), the controls go without that cover rather
 than download one for every song, and fetch it once the connection is not.
 
 ## Server requests
+
+Opening **Edit details** with a Navidrome session asks
+`GET /api/playlist/{id}` whether the playlist has an uploaded cover.
+The `uploadedImage` field distinguishes it from artwork the server picked.
+Without that field Fastsonic leaves out the cover controls. Choosing an image
+reads and previews it locally. On **Save**, changed playlist details go
+through Subsonic first. A new cover goes to `POST /api/playlist/{id}/image`
+as a multipart file named `cover` in the `image` field. The original bytes
+include any embedded metadata. **Use default** sends `DELETE` to the same
+endpoint on save. A cover-only change skips the Subsonic write. After saving,
+`getPlaylist` supplies the updated cover ID for `getCoverArt`.
 
 Library, search, playlists, stars, artwork, lyrics supplied by the server,
 streams, and scrobbles use Subsonic/OpenSubsonic. Playlist edits use form POST

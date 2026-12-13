@@ -1,4 +1,4 @@
-//! Navidrome's own API, for the three questions Subsonic cannot answer.
+//! Navidrome's own API, for listening history and playlist cover edits.
 //!
 //! Subsonic knows what is starred and what is in the library; it does not
 //! know what *you* have listened to. There is no track-level play history,
@@ -11,7 +11,8 @@
 //! this file, so the degraded path is obvious: against Gonic, or any other
 //! Subsonic server, [`NativeClient::sign_in`] fails and those three sections
 //! are empty. They must read as *this server does not keep that*, not as a
-//! broken page.
+//! broken page. Subsonic can read a playlist cover but cannot tell us whether
+//! it was uploaded or replace it. The editor leaves those controls out then.
 //!
 //! ## The session
 //!
@@ -27,7 +28,7 @@
 //! session indefinitely, and an app left closed for longer loses it. When
 //! that happens there is no way to get another without the password, which
 //! is deliberately not stored: the personalisation sections go empty until
-//! the next sign-in, and nothing else is affected. See D13.
+//! the next sign-in, and cover editing needs a new sign-in too. See D13.
 
 use std::sync::{Arc, Mutex};
 
@@ -55,6 +56,8 @@ pub enum NativeError {
     NotNavidrome,
     #[error("{0}")]
     Rejected(String),
+    #[error("HTTP {0}")]
+    Http(reqwest::StatusCode),
     #[error("network error: {0}")]
     Network(String),
     #[error("unexpected response from the server: {0}")]
@@ -66,6 +69,22 @@ impl NativeError {
     /// state on a server that is not Navidrome or after a session lapses.
     pub fn is_unavailable(&self) -> bool {
         matches!(self, Self::NoSession | Self::NotNavidrome)
+    }
+
+    pub fn cover_message(&self) -> String {
+        use reqwest::StatusCode;
+        match self {
+            Self::NoSession => "Sign in again with your password to change covers.".into(),
+            Self::NotNavidrome => "This server does not support playlist cover changes.".into(),
+            Self::Http(StatusCode::FORBIDDEN) => {
+                "This account cannot change covers on the server.".into()
+            }
+            Self::Http(StatusCode::PAYLOAD_TOO_LARGE | StatusCode::BAD_REQUEST) => {
+                "The server rejected the image. Try a smaller JPEG or PNG.".into()
+            }
+            Self::Network(_) => "Check your connection and try again.".into(),
+            _ => self.to_string(),
+        }
     }
 }
 
@@ -221,7 +240,11 @@ impl NativeClient {
 
     /// One `/api/` call. Reads the re-issued token out of the response
     /// before anything else, so that a long-running app keeps its session.
-    async fn get(&self, path: &str, params: &[(&str, String)]) -> Result<Vec<Value>> {
+    async fn request<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        build: impl FnOnce(&reqwest::Client, String) -> reqwest::RequestBuilder,
+    ) -> Result<T> {
         let session = self
             .session()
             .filter(|session| !session.token.is_empty())
@@ -229,32 +252,37 @@ impl NativeClient {
 
         self.activity.begin();
         let _activity = ActivityGuard(&self.activity);
-        let response = self
-            .http
-            .get(format!("{}/api/{path}", session.server))
+        let response = build(&self.http, format!("{}/api/{path}", session.server))
             .headers(self.headers())
             .header(TOKEN_HEADER, format!("Bearer {}", session.token))
-            .query(params)
             .send()
             .await
             .map_err(|error| NativeError::Network(error.to_string()))?;
 
-        if let Some(reissued) = response
+        let reissued = response
             .headers()
             .get(TOKEN_HEADER)
             .and_then(|value| value.to_str().ok())
             .map(|value| value.trim_start_matches("Bearer ").to_string())
-            .filter(|token| !token.is_empty() && *token != session.token)
-        {
-            self.set_session(Some(NativeSession {
-                server: session.server.clone(),
-                token: reissued,
-            }));
-        }
+            .filter(|token| !token.is_empty() && *token != session.token);
 
         let status = response.status();
         if let Some(message) = headers::gate(status, response.headers()) {
             return Err(NativeError::Rejected(message));
+        }
+        // A late reply must not replace a newer login or clear its token.
+        {
+            let mut current = self.session.lock().unwrap_or_else(|p| p.into_inner());
+            if current.as_ref() == Some(&session) {
+                if status == reqwest::StatusCode::UNAUTHORIZED {
+                    *current = None;
+                } else if let Some(token) = reissued {
+                    *current = Some(NativeSession {
+                        server: session.server,
+                        token,
+                    });
+                }
+            }
         }
         if status == reqwest::StatusCode::UNAUTHORIZED {
             // Twenty-four hours since the last sign-in, or a server that
@@ -263,14 +291,13 @@ impl NativeClient {
             log::info!(
                 "the server's own session has expired; personalisation is empty until the next sign-in"
             );
-            self.set_session(None);
             return Err(NativeError::NoSession);
         }
         if status == reqwest::StatusCode::NOT_FOUND {
             return Err(NativeError::NotNavidrome);
         }
         if !status.is_success() {
-            return Err(NativeError::Rejected(format!("HTTP {}", status.as_u16())));
+            return Err(NativeError::Http(status));
         }
 
         let body = response
@@ -278,6 +305,46 @@ impl NativeClient {
             .await
             .map_err(|error| NativeError::Network(error.to_string()))?;
         serde_json::from_str(&body).map_err(|error| NativeError::Decode(error.to_string()))
+    }
+
+    async fn get(&self, path: &str, params: &[(&str, String)]) -> Result<Vec<Value>> {
+        self.request(path, |http, url| http.get(url).query(params))
+            .await
+    }
+
+    /// Old versions omit the field. An empty field means the cover is
+    /// automatic and can be replaced, but there is nothing to delete.
+    pub async fn playlist_cover(&self, id: &str) -> Result<Option<bool>> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Details {
+            uploaded_image: Option<String>,
+        }
+        let path = playlist_path(id)?;
+        let details: Details = self.request(&path, |http, url| http.get(url)).await?;
+        Ok(details.uploaded_image.map(|name| !name.is_empty()))
+    }
+
+    pub async fn set_playlist_cover(&self, id: &str, image: Option<&[u8]>) -> Result<()> {
+        use reqwest::multipart::{Form, Part};
+        let path = format!("{}/image", playlist_path(id)?);
+        let answer: Value = self
+            .request(&path, |http, url| match image {
+                Some(bytes) => {
+                    // Navidrome detects the format from the bytes. Keep the
+                    // user's file name and path on this computer.
+                    let part = Part::bytes(bytes.to_vec()).file_name("cover");
+                    http.post(url).multipart(Form::new().part("image", part))
+                }
+                None => http.delete(url),
+            })
+            .await?;
+        if answer["status"] != "ok" {
+            return Err(NativeError::Rejected(
+                "The server did not confirm the cover change.".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn window(offset: u32, limit: u32) -> Vec<(&'static str, String)> {
@@ -329,6 +396,13 @@ impl NativeClient {
             .map(artist)
             .collect())
     }
+}
+
+fn playlist_path(id: &str) -> Result<String> {
+    if matches!(id, "" | "." | "..") {
+        return Err(NativeError::Rejected("Invalid playlist ID".into()));
+    }
+    Ok(format!("playlist/{}", urlencoding::encode(id)))
 }
 
 fn text(value: &Value, key: &str) -> String {
@@ -408,8 +482,88 @@ fn artist(artist: &Value) -> Artist {
 
 #[cfg(test)]
 mod tests {
+    use super::headers::tests::{Listener, reply, token};
     use super::*;
     use crate::api::models::pick_image;
+
+    fn signed_in(server: &Listener) -> NativeClient {
+        let native = NativeClient::new(
+            crate::http_client_builder().build().unwrap(),
+            Arc::default(),
+        );
+        native.set_session(Some(NativeSession {
+            server: format!("{}/music", server.base),
+            token: "first".into(),
+        }));
+        native.set_headers(token());
+        native
+    }
+
+    #[tokio::test]
+    async fn a_playlist_cover_uses_the_native_session_and_an_image_part() {
+        let server = Listener::with_body("127.0.0.1", |head, body| {
+            assert!(head.contains("cf-access-client-id: id.access"));
+            if head.starts_with("get /music/api/playlist/a%2fb ") {
+                assert!(head.contains("x-nd-authorization: bearer first"));
+                return reply(
+                    "200 OK",
+                    "X-ND-Authorization: Bearer next\r\n",
+                    r#"{"uploadedImage":"cover.png"}"#,
+                );
+            }
+            assert!(head.contains("x-nd-authorization: bearer next"));
+            if head.starts_with("post /music/api/playlist/a%2fb/image ") {
+                assert!(head.contains("multipart/form-data; boundary="));
+                let part = String::from_utf8_lossy(body);
+                assert!(part.contains(r#"name="image"; filename="cover""#));
+                assert!(part.contains("\r\n\r\nchosen bytes\r\n"));
+            } else {
+                assert!(head.starts_with("delete /music/api/playlist/a%2fb/image "));
+                assert!(body.is_empty());
+            }
+            reply("200 OK", "", r#"{"status":"ok"}"#)
+        });
+        let native = signed_in(&server);
+        assert_eq!(native.playlist_cover("a/b").await.unwrap(), Some(true));
+        native
+            .set_playlist_cover("a/b", Some(b"chosen bytes"))
+            .await
+            .unwrap();
+        native.set_playlist_cover("a/b", None).await.unwrap();
+        assert!(native.set_playlist_cover("..", None).await.is_err());
+        assert_eq!(server.heads().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn cover_support_requires_the_field_and_a_live_session() {
+        let server = Listener::new("127.0.0.1", |head| {
+            if head.starts_with("get /music/api/playlist/old ") {
+                reply("200 OK", "", "{}")
+            } else if head.starts_with("get /music/api/playlist/automatic ") {
+                reply("200 OK", "", r#"{"uploadedImage":""}"#)
+            } else if head.starts_with("delete ") {
+                reply("403 Forbidden", "", "private server response")
+            } else {
+                reply("401 Unauthorized", "", "")
+            }
+        });
+        let native = signed_in(&server);
+        assert_eq!(native.playlist_cover("old").await.unwrap(), None);
+        assert_eq!(
+            native.playlist_cover("automatic").await.unwrap(),
+            Some(false)
+        );
+        let error = native.set_playlist_cover("mix", None).await.unwrap_err();
+        assert!(error.cover_message().contains("cannot change"));
+        let expired = native.playlist_cover("expired").await.unwrap_err();
+        assert!(expired.cover_message().contains("Sign in again"));
+        assert!(!native.available());
+        assert!(matches!(
+            native.set_playlist_cover("mix", None).await,
+            Err(NativeError::NoSession)
+        ));
+        assert_eq!(server.heads().len(), 4);
+    }
 
     fn song() -> Value {
         serde_json::json!({

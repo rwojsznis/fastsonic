@@ -45,6 +45,27 @@ top bar runs out of room, and return to the widths you chose once it widens.
 With Queue or Lyrics open, the window cannot be made narrower than the room
 they need beside the page.
 
+### Playlist covers
+
+Open the **…** menu on a playlist you own and choose **Edit details**.
+On Navidrome 0.61 or later, click **Change cover…**, click the picture,
+or drop an image onto it. Fastsonic previews a square crop of the image
+and sends the original file when you press **Save**. Choose a JPEG, PNG,
+WebP or GIF up to 10 MB. Your server may have a lower limit.
+
+**Use default** removes an uploaded cover on save. Navidrome then chooses the
+artwork, often a grid of album covers. **Undo** reverts the cover change and
+keeps your other edits. **Cancel** or Escape discards all unsaved edits.
+If the details save but the cover fails, **Retry** keeps the selected image.
+
+The [cover editor](../assets/images/playlist-cover.png) needs an active
+Navidrome session. If it expires, sign in again with your password. Your
+administrator can restrict artwork changes. Other servers keep the
+[standard editor](../assets/images/playlist-details.png) for the name,
+description and visibility.
+
+### Playlist songs
+
 Right-clicking a song in a playlist you can edit offers **Remove from this
 playlist** even when the list is sorted or filtered; with several songs
 picked, it removes them all. A song the playlist holds more than once loses

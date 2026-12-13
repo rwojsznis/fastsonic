@@ -1883,16 +1883,6 @@ pub fn liked(app: &mut App, ui: &mut egui::Ui) {
 }
 
 #[allow(dead_code)]
-fn playlist_dialog(app: &mut App, playlist: &Playlist) {
-    app.actions.push(Action::ShowDialog(Dialog::EditPlaylist {
-        id: playlist.id.clone(),
-        name: playlist.name.clone(),
-        description: playlist.description.clone().unwrap_or_default(),
-        public: playlist.public.unwrap_or(false),
-    }));
-}
-
-#[allow(dead_code)]
 fn rect_after(ui: &egui::Ui, height: f32) -> Rect {
     let cursor = ui.cursor();
     Rect::from_min_size(
