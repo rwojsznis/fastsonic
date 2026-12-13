@@ -456,9 +456,10 @@ On Linux, control the running player over MPRIS, for example:
 playerctl --player=fastsonic play-pause
 ```
 
-MPRIS has no verb for starring a song or for playing one by name, so
-`fastsonic like` and `fastsonic play-search` reach the running instance on
-Linux too.
+MPRIS has no verb for starring a song or for playing one by name.
+On Linux, `fastsonic like` and `fastsonic play-search` use Fastsonic's
+own D-Bus interface. A launcher can send either command as soon as
+`io.github.rwojsznis.Fastsonic.Instance` appears on the session bus.
 
 On macOS and Windows, `fastsonic play-pause`, `play`, `pause`, `next`,
 `previous`, `seek`, `seek-to`, `volume`, `volume-up`, `volume-down`, `mute`,
