@@ -1404,7 +1404,9 @@ mod tests {
     #[test]
     fn the_taskbar_setting_keeps_its_choice_without_closing_settings() {
         use egui::accesskit::Role;
+        const LABEL: &str = "Show the mini player in taskbar";
         let (ctx, mut app) = accessible_app("winamp-taskbar-setting");
+        let finish_listing = app.winamp.defer_skin_listing();
         app.taskbar_hiding_supported = false;
         app.open(Page::Settings);
         accessible_frame(&ctx, &mut app, vec![]);
@@ -1413,13 +1415,16 @@ mod tests {
             !tree
                 .nodes
                 .iter()
-                .any(|(_, node)| node.label() == Some("Show the mini player in taskbar"))
+                .any(|(_, node)| node.label() == Some(LABEL))
         );
         app.taskbar_hiding_supported = true;
         accessible_frame(&ctx, &mut app, vec![]);
         let tree = accessible_frame(&ctx, &mut app, vec![]);
-        let control = accessible_node(&tree, "Show the mini player in taskbar", Role::CheckBox);
-        accessible_frame(
+        let control = accessible_node(&tree, LABEL, Role::CheckBox);
+        // The skin grid appears between the screen reader finding the switch
+        // and its click reaching the next frame.
+        finish_listing();
+        let clicked = accessible_frame(
             &ctx,
             &mut app,
             vec![accessible_action(
@@ -1428,6 +1433,8 @@ mod tests {
                 None,
             )],
         );
+        assert!(app.winamp.choices_known());
+        assert_eq!(accessible_node(&clicked, LABEL, Role::CheckBox), control);
         accessible_frame(&ctx, &mut app, vec![]);
         assert!(!app.settings.winamp_show_taskbar);
         assert!(!app.settings.winamp_window && !app.switch_intent);
@@ -4826,7 +4833,10 @@ mod tests {
             dropped_files: vec![Arc::new(DropImage(path.clone()))],
             ..Default::default()
         };
-        let _ = ctx.run_ui(input, |ui| app.frame_ui(ui));
+        // Make the drop frame carry an upload even if the preview isn't ready yet.
+        let _cover = ctx.load_texture("cover", egui::ColorImage::example(), Default::default());
+        let mut output = ctx.run_ui(input, |ui| app.frame_ui(ui));
+        output.textures_delta.clear();
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         while matches!(&app.dialog, Some(Dialog::EditPlaylist(editor)) if editor.choosing) {
             assert!(Instant::now() < deadline, "waiting for a local preview");

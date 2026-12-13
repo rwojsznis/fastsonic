@@ -47,7 +47,8 @@ remembers the window position.
 
 On Windows and in Linux X11 sessions, turn off **Show in taskbar** under
 **Settings > Mini player**, or in the **O** menu, to drop the mini player's
-taskbar button. The choice
+taskbar button. In Settings, a screen reader calls the switch **Show the mini
+player in taskbar**. You can toggle it while the skin list loads. The choice
 survives restarts. The mini player stays visible; the tray icon, Ctrl+M, the
 skin logo, and launching Fastsonic again still reach the app, and returning to
 the main window always brings its taskbar button back. Changing the option
