@@ -90,6 +90,9 @@ Apple developer account running.
   and single-instance behavior. On a MacBook with a notch, an optional
   Now Playing card drops out of the notch when you hover it while
   Fastsonic is in the background.
+- On Linux, [command-line controls](docs/_reference/settings-and-files.md#command-line)
+  let you toggle the playing song's star or play a search result as soon
+  as Fastsonic claims its D-Bus name.
 - Smooth local Play and Pause transitions, plus searchable playlist choices
   when adding one song or a selection.
 - Middle-click autoscroll: middle-click anywhere in a list and move the

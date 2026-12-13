@@ -386,7 +386,7 @@ fn read_line(stream: &mut std::net::TcpStream) -> Option<String> {
 /// forward. A `hidden` start leaves the running one where it is.
 #[cfg(target_os = "linux")]
 pub fn acquire(waker: &crate::backend::Waker, hidden: bool) -> Outcome {
-    use mpris_server::zbus::blocking::Connection;
+    use mpris_server::zbus::blocking::{Connection, connection::Builder};
     use mpris_server::zbus::fdo::{RequestNameFlags, RequestNameReply};
 
     let commands: std::sync::Arc<std::sync::Mutex<Vec<ControlCommand>>> = Default::default();
@@ -396,11 +396,19 @@ pub fn acquire(waker: &crate::backend::Waker, hidden: bool) -> Outcome {
         now_playing: std::sync::Arc::new(std::sync::Mutex::new(NOTHING_PLAYING.to_owned())),
     };
 
-    let connection = match Connection::session() {
+    // serve_at makes build wait for the method receiver. Registering the
+    // interface after claiming the name can lose the first incoming call.
+    let instance = Instance {
+        commands: std::sync::Arc::clone(&commands),
+        waker: waker.clone(),
+    };
+    let connection = match Builder::session()
+        .and_then(|builder| builder.serve_at(INSTANCE_PATH, instance))
+        .and_then(Builder::build)
+    {
         Ok(connection) => connection,
         Err(error) => {
-            // No session bus at all: nothing to coordinate through, so run.
-            log::debug!("no session bus, running unguarded: {error}");
+            log::debug!("cannot set up the session bus connection, running unguarded: {error}");
             return Outcome::Only(guard(None));
         }
     };
@@ -409,13 +417,6 @@ pub fn acquire(waker: &crate::backend::Waker, hidden: bool) -> Outcome {
     // `NameTaken` is the normal second-launch result.
     match connection.request_name_with_flags(INSTANCE_NAME, RequestNameFlags::DoNotQueue.into()) {
         Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => {
-            let instance = Instance {
-                commands: std::sync::Arc::clone(&commands),
-                waker: waker.clone(),
-            };
-            if let Err(error) = serve_instance(connection.clone(), instance) {
-                log::warn!("`fastsonic like` will not reach this instance: {error}");
-            }
             Outcome::Only(guard(Some(connection)))
         }
         Ok(_) | Err(mpris_server::zbus::Error::NameTaken) => {
@@ -464,58 +465,6 @@ impl Instance {
             .push(command);
         self.waker.wake();
         Ok(())
-    }
-}
-
-/// Serves `instance` on `connection` for the rest of the process, from a
-/// thread of its own: with tokio behind zbus, an interface's dispatch task
-/// runs on whichever runtime registers it, and outside one there is no
-/// registering it at all. This runtime is never dropped. Returns once the
-/// interface answers, or with what went wrong.
-#[cfg(target_os = "linux")]
-fn serve_instance(
-    connection: mpris_server::zbus::blocking::Connection,
-    instance: Instance,
-) -> Result<(), String> {
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-    let spawned = std::thread::Builder::new()
-        .name("fastsonic-instance".to_owned())
-        .spawn(move || {
-            let runtime = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    let _ = ready_tx.send(Err(error.to_string()));
-                    return;
-                }
-            };
-            runtime.block_on(async move {
-                let served = connection
-                    .inner()
-                    .object_server()
-                    .at(INSTANCE_PATH, instance)
-                    .await;
-                match served {
-                    Ok(_) => {
-                        let _ = ready_tx.send(Ok(()));
-                        // The interface's dispatch task lives on this
-                        // runtime; so does the thread.
-                        std::future::pending::<()>().await;
-                    }
-                    Err(error) => {
-                        let _ = ready_tx.send(Err(error.to_string()));
-                    }
-                }
-            });
-        });
-    if let Err(error) = spawned {
-        return Err(error.to_string());
-    }
-    match ready_rx.recv_timeout(std::time::Duration::from_secs(5)) {
-        Ok(result) => result,
-        Err(_) => Err("the instance interface did not come up in time".to_owned()),
     }
 }
 
@@ -864,16 +813,36 @@ mod linux_tests {
             );
             return;
         }
+
+        // Only the child runs this code. A lost reply to call_with_flags
+        // can outlive the connection's method timeout. Let the child fail
+        // so dbus-run-session tears down the bus and the suite can finish.
+        let (done, completion) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            check_instance_commands();
+            let _ = done.send(());
+        });
+        completion
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("private session bus commands did not finish within 15 seconds");
+    }
+
+    fn check_instance_commands() {
         assert!(toggle_saved().is_err(), "nothing is running yet");
         let Outcome::Only(guard) = acquire(&Default::default(), false) else {
             panic!("the first instance holds the name");
         };
+        // The first command must work immediately, without a sleep or retry.
         toggle_saved().unwrap();
         assert_eq!(
             std::mem::take(&mut *guard.commands().lock().unwrap()),
             vec![ControlCommand::ToggleSaved],
             "like only toggles the saved state"
         );
+        assert!(matches!(
+            acquire(&Default::default(), true),
+            Outcome::Surfaced
+        ));
         play_search_on_instance("album", "abbey road").unwrap();
         assert!(
             play_search_on_instance("song", "abbey road").is_err(),
