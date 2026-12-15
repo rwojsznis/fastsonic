@@ -1,219 +1,151 @@
 # Getting Started
 
+You'll need your music server's address, username and password. Fastsonic
+works with Navidrome (0.51.0 or newer), Gonic and other Subsonic/OpenSubsonic
+servers.
+
 ## Install
 
-Release builds for Linux, macOS and Windows are on the
-[releases page](https://github.com/rwojsznis/fastsonic/releases), with a
-`checksums.txt` beside them. The macOS app is signed with a Developer ID
-and notarized by Apple, so it opens like any other downloaded app. The
-Windows build is not signed, so SmartScreen will object on first open.
-There is no Homebrew tap and no AUR package.
+[Download Fastsonic](https://github.com/rwojsznis/fastsonic/releases) ·
+[Build from source](#build-from-source) · [Troubleshooting](#troubleshooting)
 
-SmartScreen may warn about an unknown publisher the first time a Windows
-file runs; choose **More info**, then **Run anyway**. The Windows files are
-not signed with a publisher certificate, so Windows has no publisher name to
-show.
+| Platform | What to do |
+| --- | --- |
+| macOS | Open the universal `.dmg` and drag Fastsonic to **Applications**. The app is signed and notarized. |
+| Windows | Run the installer ending in `-setup.exe`. For a [portable copy](../_reference/settings-and-files.md#portable-copies), extract the ZIP and open `fastsonic.exe`. |
+| Linux | Extract the archive ending in `linux-gnu.tar.gz` and run `./fastsonic` from its folder. |
 
-To check a Windows download against `checksums.txt`, print its SHA-256 hash
-in PowerShell and compare it with that file's line, ignoring letter case:
+On Windows and Linux, choose `x86_64` for Intel or AMD and `aarch64` for ARM64.
+
+## Connect to your server
+
+1. In **Server address**, enter the full URL, such as
+   `https://music.example.net` or `http://192.168.1.20:4533`.
+2. Enter your server username and password. If you use
+   [Cloudflare Access](#cloudflare-access), add the headers below.
+3. Click **Connect**.
+
+Fastsonic [saves a token](../_reference/how-it-connects.md#saved-credentials)
+and never stores your password. Some Home sections require Navidrome.
+
+### Cloudflare Access
+
+Use HTTPS. Create a service token and allow it in a **Service Auth** policy
+for your application. Under **Extra headers…**, enter the two headers on
+separate lines.
+
+```text
+CF-Access-Client-Id: <client id>.access
+CF-Access-Client-Secret: <client secret>
+```
+
+Only your server receives these [headers](../_reference/how-it-connects.md#extra-headers).
+
+## Basics
+
+Press `/` to search, then double-click a song to play it. Right-click a song
+for **Play next**, **Add to queue** or **Add to playlist**.
+
+Click the heart in the player bar to save the song to **Liked Songs**.
+Click it again to choose playlists, then select **Done**.
+
+| Action | Shortcut |
+| --- | --- |
+| Play or pause | `Space` |
+| Search | `/` or `Ctrl+F` |
+| Queue | `Q` |
+| Lyrics | `L` |
+| Full-screen lyrics | `F` |
+| Show all shortcuts | `?` or `Ctrl+/` |
+| Quit | `Ctrl+Q` |
+
+On macOS, use `Cmd` in place of `Ctrl`.
+
+By default, music keeps playing when you close the window. Reopen Fastsonic
+from the system tray (menu bar or Dock on macOS). See
+[Everyday Use](using-fastsonic.md) for more controls.
+
+## Lyrics
+
+Press `L` or click the microphone. Click a synced line to jump to it, or
+scroll ahead and click **Follow** to return to the current line.
+
+In full screen, `Q` toggles the queue and `V` toggles
+[MilkDrop](milkdrop.md) behind the lyrics. Use `N` and `P` to change presets.
+Press `Esc` to leave full screen.
+
+## Troubleshooting
+
+### Fastsonic can't connect
+
+Check the full server URL, including the port. A bare hostname defaults to
+`http://`. For `https://`, your operating system must trust the server's
+certificate.
+
+### Fastsonic won't open
+
+Fastsonic needs OpenGL 2.0 or newer. MilkDrop needs OpenGL 3.3.
+Install your graphics driver or enable GPU acceleration in your virtual
+machine. For Windows on ARM, install or repair the **OpenCL, OpenGL & Vulkan
+Compatibility Pack** from the Microsoft Store.
+
+Check [`fastsonic.log`](../_reference/settings-and-files.md#where-things-live)
+for the startup error.
+
+### Windows shows an unknown publisher
+
+Windows builds are unsigned. To check a download, run this in PowerShell
+and compare the SHA-256 hash with the matching entry in `checksums.txt`
+on the releases page.
 
 ```powershell
 Get-FileHash "$HOME\Downloads\fastsonic-v*-pc-windows-msvc*"
 ```
 
-If Windows Security flags a download, open **Windows Security → Virus &
-threat protection → Protection history** and note the threat name. Include
-it, and the file's hash, when you
-[report the problem](https://github.com/rwojsznis/fastsonic/issues/new?template=bug.yml).
-To ask Microsoft to review the file, send it through
-[Submit a file for malware analysis](https://www.microsoft.com/en-us/wdsi/filesubmission)
-as incorrectly detected.
+If the hash matches and you trust the download, choose **More info** →
+**Run anyway** in SmartScreen.
 
-On Windows, the ZIP is a portable copy: extract it anywhere and open
-`fastsonic.exe`. It keeps its settings, sign-in and caches in a
-`fastsonic-data` folder next to it, starting the first time from a copy of
-the installed copy's settings and sign-in, so the folder carries everything
-(see [portable copies](../_reference/settings-and-files.md#portable-copies)).
+If Windows Security flags a threat, check **Protection history** and
+[report the threat name and file hash](https://github.com/rwojsznis/fastsonic/issues/new?template=bug.yml).
 
-Uninstalling on Windows while the installed copy runs stops before removing
-anything and offers **Retry**, **Close Fastsonic** or **Cancel**. Close
-Fastsonic ends that copy at once, never a portable one elsewhere. A silent
-uninstall leaves everything in place instead.
+### Song titles show empty boxes on Linux
 
-Fastsonic draws its window with OpenGL 2.0 or newer, which the graphics
-driver of any current PC or Mac provides. A virtual machine or remote session
-without a graphics driver, such as Windows on the Microsoft Basic Display
-Adapter, may not offer it; Fastsonic then cannot open its window and says
-so in a dialog that offers to open this page: a message box on Windows, an
-alert on macOS, and zenity or kdialog on Linux (with neither installed, the
-reason is only in the log). Install the machine's graphics driver or enable
-GPU acceleration for the virtual machine.
-Snapdragon PCs running Windows on ARM have no OpenGL in their graphics
-driver; Windows provides it through Microsoft's OpenCL, OpenGL & Vulkan
-Compatibility Pack from the Microsoft Store, and when it is missing
-Fastsonic says so and offers to open the pack's Store page, whichever
-installer it came from. On an ARM PC, use the aarch64 installer: the x86_64
-one runs there only under emulation, and asks before installing.
-There is no separate software-rendering mode. MilkDrop needs OpenGL 3.3.
-The log records the OpenGL renderer each window got, and the error when one
-could not open, so a launch that shows nothing still leaves something to
-report.
+Install `noto-fonts` and `noto-fonts-cjk` on Arch, or `fonts-noto` and
+`fonts-noto-cjk` on Debian or Ubuntu.
 
-To build instead, with [Rust](https://rustup.rs) 1.95 or newer:
+## Build from source
 
-```sh
-git clone https://github.com/rwojsznis/fastsonic
-cd fastsonic
-cargo install --path .
-```
+Install [Rust](https://rustup.rs) 1.95 or newer. The default build includes
+MilkDrop and needs CMake, a C++ compiler and libclang. To skip MilkDrop,
+add `--no-default-features` to the install command.
 
-MilkDrop is enabled by default and builds projectM from source, which also
-needs CMake, a C++ compiler, and libclang. Use `--no-default-features` if you
-do not want MilkDrop. The repository's `nix develop` environment includes the
-complete toolchain.
-
-On Arch Linux:
+### Arch Linux
 
 ```sh
 sudo pacman -S --needed alsa-lib libpulse libxkbcommon wayland cmake clang
 ```
 
-On Debian or Ubuntu:
+### Debian or Ubuntu
 
 ```sh
 sudo apt install libasound2-dev libpulse-dev libxkbcommon-dev libwayland-dev \
   libgl1-mesa-dev cmake clang libclang-dev
 ```
 
-On Windows, the default build needs Visual Studio 2022, CMake, LLVM, and vcpkg
-with `glew:x64-windows-static-md`; set `VCPKG_INSTALLATION_ROOT` to the vcpkg
-folder.
+### Windows
 
-Text is drawn the way the desktop draws its own: on Linux, Fastsonic reads the
-font hinting and antialiasing settings from the desktop portal, or from
-fontconfig, once at startup; macOS text is unhinted, as CoreText draws it; and
-Windows uses slight hinting. Fastsonic uses system fonts for scripts that its
-interface font does not cover. Where the face chosen for Chinese characters
-lacks the simplified forms (a Japanese face does), a face that has them is
-added behind it; on macOS the same goes for Japanese forms a Chinese face
-lacks. On Linux, install `noto-fonts` and `noto-fonts-cjk` (Arch) or
-`fonts-noto` and `fonts-noto-cjk` (Debian or Ubuntu) if titles appear as empty
-boxes.
+For MilkDrop, install Visual Studio 2022 with C++ tools, CMake, LLVM and
+vcpkg. Set `VCPKG_INSTALLATION_ROOT` to your vcpkg folder. Run
+`vcpkg install glew:x64-windows-static` on x64 or
+`vcpkg install glew:arm64-windows-static` on ARM64.
 
-## Connect to your server
+### Build and install
 
-Start the app and enter:
+If you use Nix, run `nix develop` after `cd fastsonic` to load the toolchain
+and dependencies.
 
-1. The base URL of your server, such as `https://music.example.net` or
-   `http://192.168.1.20:4533`.
-2. Your server username.
-3. Your password.
-
-Press **Connect**. Fastsonic sends the password once to Navidrome's login
-endpoint and stores the salted Subsonic token returned by the server, not the
-password. A bare host is treated as `http://`; HTTPS certificates must be
-trusted by the operating system. See [How It Connects](../_reference/how-it-connects.md) for
-the exact network and credential behavior.
-
-If the server sits behind a gate such as Cloudflare Access, choose **Extra
-headers…** under the password and enter the headers it wants, one
-`Name: value` a line. For Cloudflare Access, create a service token, allow it
-in a Service Auth policy on the application, and enter both of its headers:
-
+```sh
+git clone https://github.com/rwojsznis/fastsonic
+cd fastsonic
+cargo install --locked --path .
 ```
-CF-Access-Client-Id: <client id>.access
-CF-Access-Client-Secret: <client secret>
-```
-
-The headers are sent with every request to the server and to no other host,
-and are kept with the sign-in until you sign out. The server address must
-start with `https://` for them to be sent.
-
-Fastsonic supports Navidrome 0.51.0 and newer. Other compatible
-Subsonic/OpenSubsonic servers can provide the core library and playback
-features; Navidrome-only personalisation sections may be empty.
-
-## Basics
-
-- Closing the window keeps music playing from the system tray (the menu bar
-  on macOS) by default. Reopen it from the tray or Dock, and quit from the
-  tray menu or Ctrl+Q (Cmd+Q).
-  On macOS, Settings can also keep Fastsonic out of the Dock, in the menu
-  bar only.
-- Fastsonic can start with your computer. Under **Settings > Playback on
-  this computer**, **Start with your computer** opens it when you log in,
-  **With the window** or quietly **In the tray** (**In the menu bar** on
-  macOS).
-- The tray icon can match your panel. On Linux and Windows, **Settings >
-  Playback on this computer > Tray icon** shows it in colour, white or
-  black. The macOS menu bar already draws it black or white to match itself.
-  Show on an open window brings it forward; Wayland compositors refuse
-  that to the app itself, except niri and Hyprland, which Fastsonic asks
-  through `niri msg` or `hyprctl dispatch` to focus the window and switch
-  to its workspace.
-- Space plays and pauses—even when a row or button has focus—Ctrl+F or `/`
-  searches, selecting the current query so typing replaces it, and `Q` opens
-  the queue. The other single-key shortcuts, such
-  as M, S, R and B, also work from a focused song row; text fields keep
-  these keys for typing, and an open dialog keeps the single letters.
-  Ctrl+/ shows every shortcut. On macOS, Cmd replaces Ctrl.
-- Page Up and Page Down scroll the page by a screen, and Home and End go to
-  its top and bottom. A text field, an open menu or a dialog keeps these
-  keys, and they leave the selected songs as they are.
-- A mouse wheel notch scrolls as far as it does in Chrome: 120 points on
-  Linux, 40 for each line macOS reports, and on Windows 100 for the
-  default of three lines a notch, following the lines set under Mouse in
-  Windows Settings.
-- Right-click a song, playlist, album, or artist for actions such as Play
-  next, star, add to playlist, and copy link.
-  In **Add to playlist**, each playlist shows its cover; type to filter,
-  use Up or Down to pick a match, and press Enter to add the song to it.
-- **Pages keep their shape while they load.** Until the server answers, grey
-  rows and cards in the shape of the songs, albums and artists to come stand
-  in for them. A list that is loading more at its end still shows
-  **Loading…**.
-- **The heart likes, then checks off playlists.** In the player bar, the
-  heart stars the playing song, adding it to Liked Songs. Once it is liked,
-  the heart opens a list of your playlists with their covers, Liked Songs
-  checked at the top. Check the playlists the song belongs in, uncheck Liked
-  Songs to unstar it, then choose **Done**; nothing changes before that, and
-  a click outside the list changes nothing. A playlist whose songs Fastsonic
-  has read in full shows a check when it already holds the song, and
-  unchecking it takes every copy of the song out. A fainter circle marks a
-  playlist not read in full, which may already hold the song: checking it
-  adds the song, as another copy if it is there already, and leaving it
-  unchecked leaves the playlist as it is.
-
-## Lyrics
-
-Choose the microphone button in the player bar, or press **L**, to open lyrics.
-Synced lyrics follow the playing line automatically. Scroll to pause following,
-choose **Follow** to resume it, or choose a line to seek there.
-Scrolling to the end of synced lyrics removes the empty room once the lines
-below the sung line fill the view. Near the end, just enough room remains for
-the sung line to reach its follow position about a fifth of the way down.
-Untimed lyrics stop with only a small margin below the last line. The expand
-button in the lyrics panel or at the right of the player bar, or **F** when no
-text field has focus, opens the full-screen view;
-press **F** or **Esc**, or choose the shrink button, to return to the previous
-window mode. In a wide window, the cover sits beside the lyrics; a song with no
-words shows its cover alone. There, **Q** shows or hides the queue as a column
-on the right without leaving full screen, and a Queue panel open when you
-enter becomes that column. Drag the column's left edge to resize it; the Queue
-panel keeps the width you choose.
-
-Press **V** in full screen lyrics, or click anywhere that isn't a line of
-lyrics or a control, to put MilkDrop behind the words instead of the cover's
-art, and do the same again to bring the art back; Fastsonic remembers which
-you chose. **N** and **P** change the preset there. The picture is dimmed as
-far as it takes to keep the words clear, and holds still while the music is
-paused. It uses the presets you have: with none, they are downloaded and the
-art stays until they arrive. It follows the sound after the equalizer and
-before the volume, like every visualizer.
-
-Click the album art in full screen lyrics to leave MilkDrop alone on the
-screen, edge to edge and at full brightness, even if it was off. Move the mouse
-to see the player's controls for a few seconds; the cursor hides with them.
-Any other click brings everything back as it was, and **Esc** leaves full
-screen. **V**, **N** and **P** still work. A song with no art, or a computer
-with no MilkDrop to show, stays as it is.
