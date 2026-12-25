@@ -101,6 +101,9 @@ It keeps results in memory and stops polling when hidden.
   (`songIndexToRemove`) of the selected copies.
 - To **move or insert songs**, Fastsonic rereads the playlist and sends
   the full song order to `createPlaylist`, keeping the same ID and name.
+- To **show which playlists hold the playing song**, the heart's checklist
+  calls `getPlaylist` for up to 20 that are not loaded in full, four at a time
+  and the playing one first. Open it again to check 20 more.
 - To **keep the playlist on screen current**, Fastsonic calls `getPlaylists`
   every five minutes, and when you play from it, at most once a minute. It
   rereads the playlist only if its change time or song count differs, or if it

@@ -4693,6 +4693,63 @@ mod tests {
         app.backend.shutdown();
     }
 
+    /// Opening the heart's checklist looks for the song in the playlists not
+    /// read yet, once, and the open list checks one that turns out to hold it.
+    #[test]
+    fn the_open_heart_checklist_checks_a_playlist_found_to_hold_the_song() {
+        use crate::backend::ApiRequest;
+        use egui::accesskit::{Action as AccessibleAction, Role};
+
+        let (ctx, mut app) = accessible_app("heart-checklist-look");
+        checklist_playlists(&mut app);
+        let click = |app: &mut App, label: &str, role: Role| {
+            let tree = accessible_frame(&ctx, app, vec![]);
+            let node = accessible_node(&tree, label, role);
+            accessible_frame(
+                &ctx,
+                app,
+                vec![accessible_action(node, AccessibleAction::Click, None)],
+            );
+            // A menu's first frame only measures it.
+            accessible_frame(&ctx, app, vec![]);
+        };
+        accessible_frame(&ctx, &mut app, vec![]);
+        app.backend.asked_api();
+        click(&mut app, "Add to playlist", Role::Button);
+        accessible_frame(&ctx, &mut app, vec![]);
+        let looked: Vec<(String, String)> = app
+            .backend
+            .asked_api()
+            .into_iter()
+            .filter_map(|request| match request {
+                ApiRequest::PlaylistHolds { id, uri } => Some((id, uri)),
+                _ => None,
+            })
+            .collect();
+        let now = app.now_playing().unwrap().uri;
+        let expected = ["drive", "day", "road"].map(|id| (id.to_string(), now.clone()));
+        assert_eq!(looked, expected);
+
+        let mut road = PlaylistPage::default();
+        road.items.items = playlist_rows(vec![Track {
+            uri: now.clone(),
+            ..Default::default()
+        }]);
+        app.playlist_pages.insert("road".into(), road);
+        let tree = accessible_frame(&ctx, &mut app, vec![]);
+        assert!(accessible_checked(&tree, "Road trip"), "known meanwhile");
+        assert!(!accessible_checked(&tree, "Night drive"));
+        assert!(!accessible_checked(&tree, "Daylight"));
+
+        click(&mut app, "Road trip", Role::CheckBox);
+        click(&mut app, "Done", Role::Button);
+        let removed = app.backend.asked_api().into_iter().any(|request| {
+            matches!(request, ApiRequest::RemoveFromPlaylist { playlist_id, .. } if playlist_id == "road")
+        });
+        assert!(removed, "it can be taken out of a playlist never opened");
+        app.backend.shutdown();
+    }
+
     /// The selection menu offers Play next, which asks for the picked songs
     /// in the order shown, a repeated one as often as it was picked.
     #[test]

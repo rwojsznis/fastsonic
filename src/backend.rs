@@ -158,6 +158,11 @@ pub enum ApiRequest {
         offset: u32,
         generation: u64,
     },
+    /// Whether a playlist holds the song at `uri`.
+    PlaylistHolds {
+        id: String,
+        uri: String,
+    },
     /// Every playlist as the server lists it: when it last changed, how
     /// many songs it has and its cover, with none of its songs read.
     ListedPlaylists {
@@ -302,6 +307,7 @@ impl ApiRequest {
                 | Self::AlbumShelf { .. }
                 | Self::MyPlaylists { .. }
                 | Self::PlaylistSample { .. }
+                | Self::PlaylistHolds { .. }
                 | Self::ListedPlaylists { .. }
                 | Self::WholePlaylist { .. }
                 | Self::NowPlaying { .. }
@@ -369,6 +375,11 @@ pub enum ApiResponse {
         id: String,
         generation: u64,
         result: ApiResult<Page<PlaylistItem>>,
+    },
+    PlaylistHolds {
+        id: String,
+        uri: String,
+        result: ApiResult<bool>,
     },
     ListedPlaylists {
         generation: u64,
@@ -1670,6 +1681,11 @@ async fn handle(
             result: client.playlist_items(&id, offset, PLAYLIST_PAGE_SIZE).await,
             id,
             generation,
+        },
+        ApiRequest::PlaylistHolds { id, uri } => ApiResponse::PlaylistHolds {
+            result: client.playlist_holds(&id, &uri).await,
+            id,
+            uri,
         },
         ApiRequest::ListedPlaylists { generation } => ApiResponse::ListedPlaylists {
             generation,

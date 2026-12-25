@@ -1061,6 +1061,29 @@ impl PlaylistChecks {
         }
     }
 
+    /// Whether some playlist may hold the song for all that is known.
+    pub(crate) fn has_unknown(&self) -> bool {
+        !self.unknown.is_empty()
+    }
+
+    /// Takes in what was found out about the unknown playlists since. One
+    /// that holds the song is checked, also when the listener had just
+    /// checked it themselves: it is not added again.
+    pub(crate) fn learn(&mut self, app: &App) {
+        let found: Vec<(String, bool)> = self
+            .unknown
+            .iter()
+            .filter_map(|id| Some((id.clone(), app.playlist_holds(id, &self.uri)?)))
+            .collect();
+        for (id, holds) in found {
+            self.unknown.remove(&id);
+            if holds {
+                self.chosen.insert(id.clone());
+                self.holding.insert(id);
+            }
+        }
+    }
+
     pub(crate) fn mark(&self, id: &str) -> Mark {
         if self.chosen.contains(id) {
             Mark::Checked

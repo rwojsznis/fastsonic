@@ -30,6 +30,8 @@ use crate::tray::{TrayCommand, TrayService};
 use crate::util;
 
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(280);
+/// How many playlists one look at the heart's checklist reads for the song.
+const SONG_PLAYLIST_READS: usize = 20;
 /// How often the open Listening activity panel asks the server again.
 const LISTENERS_POLL: Duration = Duration::from_secs(15);
 /// How long a suspend or the end of the session waits for pending file
@@ -342,6 +344,11 @@ pub struct App {
     /// agrees. The heart's checklist reads them before the rows, so an edit
     /// shows at once and a read that lags behind it cannot undo it.
     playlist_edits: HashMap<String, HashMap<String, bool>>,
+    /// The song the heart's checklist last looked for.
+    song_playlists_uri: String,
+    /// Whether the playlists read for that song hold it, by playlist id.
+    /// `None` while the answer is on its way.
+    song_playlists: HashMap<String, Option<bool>>,
     load_generation: u64,
     pub album_pages: HashMap<String, AlbumPage>,
     pub artist_pages: HashMap<String, ArtistPage>,
@@ -752,6 +759,8 @@ impl App {
             search: SearchState::default(),
             playlist_pages: HashMap::new(),
             playlist_edits: HashMap::new(),
+            song_playlists_uri: String::new(),
+            song_playlists: HashMap::new(),
             load_generation: 0,
             album_pages: HashMap::new(),
             artist_pages: HashMap::new(),
@@ -2029,6 +2038,7 @@ impl App {
         self.home = HomeData::default();
         self.playlist_pages.clear();
         self.playlist_edits.clear();
+        self.song_playlists.clear();
         self.album_pages.clear();
         self.artist_pages.clear();
         self.radio_pages.clear();
@@ -4689,6 +4699,21 @@ impl App {
                 }
                 self.request_user_names(adders);
             }
+            ApiResponse::PlaylistHolds { id, uri, result } => {
+                // Only the look that still waits for it: an edit since then
+                // knows better than this read.
+                if uri == self.song_playlists_uri && self.song_playlists.get(&id) == Some(&None) {
+                    match result {
+                        Ok(holds) => {
+                            self.song_playlists.insert(id, Some(holds));
+                        }
+                        Err(error) => {
+                            log::debug!("couldn't look for a song in a playlist: {error}");
+                            self.song_playlists.remove(&id);
+                        }
+                    }
+                }
+            }
             ApiResponse::ListedPlaylists { generation, result } => {
                 self.playlists_listed(generation, result);
             }
@@ -6161,6 +6186,7 @@ impl App {
                     position: None,
                 });
             }
+            Action::FindInPlaylists(uri) => self.find_in_playlists(uri),
             Action::UpdatePlaylists { uri, add, remove } => {
                 for playlist_id in remove {
                     let removal = Action::RemoveFromPlaylist {
@@ -7215,9 +7241,12 @@ impl App {
         if let ApiRequest::AddToPlaylist { playlist_id, .. }
         | ApiRequest::RemoveFromPlaylist { playlist_id, .. }
         | ApiRequest::ReorderPlaylist { playlist_id, .. } = &request
-            && let Some(page) = self.playlist_pages.get_mut(playlist_id)
         {
-            page.pending_writes += 1;
+            // What was found there, or is being looked for, is from before.
+            self.song_playlists.remove(playlist_id);
+            if let Some(page) = self.playlist_pages.get_mut(playlist_id) {
+                page.pending_writes += 1;
+            }
         }
         self.backend.api(request);
     }
@@ -7268,10 +7297,38 @@ impl App {
         })
     }
 
+    /// Looks for a song in the playlists that may hold it for all this
+    /// client knows, the one playing first. Each has to be read whole, so one
+    /// look stops after a number of them, and the next goes on.
+    fn find_in_playlists(&mut self, uri: String) {
+        if self.song_playlists_uri != uri {
+            self.song_playlists.clear();
+            self.song_playlists_uri.clone_from(&uri);
+        }
+        let mut unread: Vec<String> = self
+            .editable_playlists()
+            .into_iter()
+            .map(|(id, _)| id)
+            .filter(|id| {
+                !self.song_playlists.contains_key(id) && self.playlist_holds(id, &uri).is_none()
+            })
+            .collect();
+        let playing = self.playing_context_uri();
+        unread.sort_by_key(|id| Some(convert::uri(Kind::Playlist, id)) != playing);
+        for id in unread.into_iter().take(SONG_PLAYLIST_READS) {
+            self.song_playlists.insert(id.clone(), None);
+            self.backend.api(ApiRequest::PlaylistHolds {
+                id,
+                uri: uri.clone(),
+            });
+        }
+    }
+
     /// Whether the playlist holds the song: as this client last changed it,
-    /// or else as its loaded rows say. A song found in the rows is there
-    /// even when they are partial; not finding it says so only when every
-    /// row is held. `None` when that cannot be told without reading it.
+    /// or else as its loaded rows say, or as a look for the song found. A
+    /// song found in the rows is there even when they are partial; not
+    /// finding it says so only when every row is held. `None` when that
+    /// cannot be told without reading it.
     pub fn playlist_holds(&self, playlist_id: &str, uri: &str) -> Option<bool> {
         if let Some(held) = self
             .playlist_edits
@@ -7280,13 +7337,20 @@ impl App {
         {
             return Some(*held);
         }
-        let page = self.playlist_pages.get(playlist_id)?;
-        let found = page
-            .items
-            .items
-            .iter()
-            .any(|row| row.playable().is_some_and(|item| item.uri() == uri));
-        (found || page.items.is_complete() || page.cache_complete).then_some(found)
+        if let Some(page) = self.playlist_pages.get(playlist_id) {
+            let found = page
+                .items
+                .items
+                .iter()
+                .any(|row| row.playable().is_some_and(|item| item.uri() == uri));
+            if found || page.items.is_complete() || page.cache_complete {
+                return Some(found);
+            }
+        }
+        if uri != self.song_playlists_uri {
+            return None;
+        }
+        self.song_playlists.get(playlist_id).copied().flatten()
     }
 
     /// Forgets this client's edits to a playlist that its rows, now read in
@@ -10799,6 +10863,113 @@ mod tests {
         playlist_with_songs(&mut app, "pl", &[once, twice]);
         let request = played_playlist_row(&mut app, twice, 1);
         assert_eq!(request.offset_position, None);
+        app.backend.shutdown();
+    }
+
+    /// Opening the heart's checklist looks for the song in the playlists it
+    /// is not known to be in or not, the playing one first and a bounded
+    /// number at a time, and checks the ones that turn out to hold it. An
+    /// edit made meanwhile outranks a read from before it.
+    #[test]
+    fn the_heart_checklist_finds_the_song_in_unread_playlists() {
+        use crate::ui::widgets::{Mark, PlaylistChecks};
+
+        let ctx = egui::Context::default();
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+        app.user = Some(User {
+            id: "me".into(),
+            ..Default::default()
+        });
+        let make = |id: String| Playlist {
+            uri: convert::uri(Kind::Playlist, &id),
+            owner: crate::api::models::Owner {
+                id: Some("me".into()),
+                ..Default::default()
+            },
+            id,
+            ..Default::default()
+        };
+        let mut playlists: Vec<_> = (0..30).map(|n| make(format!("list{n}"))).collect();
+        playlists.push(make("read".into()));
+        playlists.push(make("playing".into()));
+        app.library.playlists = Loadable::Loaded(playlists);
+        playlist_with_songs(&mut app, "read", &["sonic:track:other"]);
+        app.assumed_context = Some(AssumedContext {
+            uri: "sonic:playlist:playing".into(),
+            shuffle: None,
+            at: Instant::now(),
+        });
+        let song = "sonic:track:wanted";
+        let look = |app: &mut App| -> Vec<String> {
+            app.apply(Action::FindInPlaylists(song.into()), &ctx);
+            app.backend
+                .asked_api()
+                .into_iter()
+                .filter_map(|request| match request {
+                    ApiRequest::PlaylistHolds { id, uri } if uri == song => Some(id),
+                    _ => None,
+                })
+                .collect()
+        };
+        let answer = |app: &mut App, id: &str, result| {
+            app.handle_api(ApiResponse::PlaylistHolds {
+                id: id.into(),
+                uri: song.into(),
+                result,
+            });
+        };
+        let mut checks = PlaylistChecks::new(&app, song);
+        assert!(checks.has_unknown());
+        let first = look(&mut app);
+        assert_eq!(first.len(), 20, "a bounded number at a time");
+        assert_eq!(first[0], "playing");
+        assert!(!first.contains(&"read".to_string()), "its rows say");
+        answer(&mut app, "playing", Ok(true));
+        answer(&mut app, "list0", Ok(false));
+        let failed = crate::api::subsonic::ApiError::Network("offline".into());
+        answer(&mut app, "list1", Err(failed));
+        checks.learn(&app);
+        assert_eq!(checks.mark("playing"), Mark::Checked);
+        assert_eq!(checks.mark("list0"), Mark::Unchecked);
+        assert_eq!(checks.mark("list1"), Mark::Unknown);
+        assert_eq!(checks.mark("list2"), Mark::Unknown, "no answer yet");
+        assert!(checks.changes(&app).is_none(), "nothing to do yet");
+
+        // Added, and then a removal that fails: neither the read under way
+        // nor the one answered before says what the playlists hold now.
+        for id in ["list2", "list0"] {
+            app.apply(
+                Action::UpdatePlaylists {
+                    uri: song.into(),
+                    add: vec![(id.into(), id.into())],
+                    remove: Vec::new(),
+                },
+                &ctx,
+            );
+        }
+        answer(&mut app, "list2", Ok(false));
+        assert_eq!(app.playlist_holds("list2", song), Some(true));
+        for id in ["list2", "list0"] {
+            app.handle_api(ApiResponse::PlaylistItemsChanged {
+                id: id.into(),
+                message: String::new(),
+                result: Err(crate::api::subsonic::ApiError::NotSignedIn),
+            });
+            assert_eq!(app.playlist_holds(id, song), None);
+        }
+
+        // Looking again asks only about the ones not known, and goes on
+        // where the first look stopped. Another song starts over.
+        let again = look(&mut app);
+        for id in ["list0", "list1", "list2", "list29"] {
+            assert!(again.contains(&id.to_string()), "{id}");
+        }
+        assert!(!again.contains(&"playing".to_string()));
+        assert!(look(&mut app).is_empty(), "every other is being read");
+        assert_eq!(app.playlist_holds("playing", "sonic:track:other"), None);
+        app.reset_data();
+        assert_eq!(app.playlist_holds("playing", song), None, "signed out");
         app.backend.shutdown();
     }
 

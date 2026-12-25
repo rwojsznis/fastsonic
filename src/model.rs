@@ -1127,6 +1127,9 @@ pub enum Action {
         add: Vec<(String, String)>,
         remove: Vec<String>,
     },
+    /// Find out which playlists hold the song at this URI, for the heart's
+    /// checklist.
+    FindInPlaylists(String),
     /// Put these songs on the clipboard, one `sonic:track:` link a line.
     CopySongs(Vec<String>),
     /// Add the songs on a pasted clipboard to a playlist.

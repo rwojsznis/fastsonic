@@ -569,6 +569,16 @@ impl SubsonicClient {
         ))
     }
 
+    /// `ApiRequest::PlaylistHolds`. Subsonic cannot be asked for one song of
+    /// a playlist, so all of it is read.
+    pub async fn playlist_holds(&self, id: &str, uri: &str) -> Result<bool> {
+        let playlist = self.get_playlist(id).await?;
+        Ok(playlist
+            .entry
+            .iter()
+            .any(|song| convert::track_uri(&song.id) == uri))
+    }
+
     /// `ApiRequest::CreatePlaylist`. Subsonic creates a playlist with its
     /// songs; the name is all `createPlaylist` takes, so the description
     /// and visibility follow in a second call.
