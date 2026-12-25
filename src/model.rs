@@ -399,6 +399,10 @@ pub fn move_together<T>(items: &mut Vec<T>, rows: &[usize], to: usize) -> bool {
     true
 }
 
+/// The view of a selection whose rows are places in a playlist that was read
+/// again, until its table draws them and knows which rows show them.
+pub const MOVED_ROWS: &str = "moved";
+
 /// Selected track-table rows for batch actions.
 ///
 /// Selection belongs to one page and clears when sorting, filtering, or paging
@@ -657,6 +661,24 @@ pub struct PlaylistPage {
     /// Edits sent and not yet answered. Until the last answer, a read of
     /// the rows could come from before them, so none is asked for or taken.
     pub pending_writes: usize,
+    /// When the server was last asked whether the list changed, counted at
+    /// first from its rows coming in.
+    pub checked_at: Option<Instant>,
+    /// The playlist as the server listed it when a check found it changed.
+    pub listed: Option<Playlist>,
+    /// The changed list, until the page can show it.
+    pub fresh: Option<FreshPlaylist>,
+}
+
+/// A playlist read again, whole, because it changed on the server.
+#[derive(Clone, Debug)]
+pub struct FreshPlaylist {
+    /// The page's generation the read belongs to.
+    pub generation: u64,
+    pub playlist: Playlist,
+    pub rows: Vec<PlaylistItem>,
+    /// Whether its cover may be nothing but another pick from its songs.
+    pub cover_repicked: bool,
 }
 
 #[derive(Default)]

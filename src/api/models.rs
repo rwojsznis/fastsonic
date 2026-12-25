@@ -350,6 +350,11 @@ pub struct Playlist {
     pub collaborative: bool,
     #[serde(default)]
     pub snapshot_id: Option<String>,
+    /// Until when a smart playlist, whose songs the server picks by rules,
+    /// stays as last picked. `None` for any other, and from a server that
+    /// does not say.
+    #[serde(default)]
+    pub valid_until: Option<String>,
     #[serde(default)]
     pub tracks: Option<TrackCount>,
     #[serde(default, rename = "items")]
@@ -370,6 +375,15 @@ impl Playlist {
 
     pub fn owned_by(&self, user_id: &str) -> bool {
         self.owner.id.as_deref() == Some(user_id)
+    }
+
+    /// Whether reading a smart playlist at `now` makes the server pick its
+    /// songs again. Nothing else does, so its `snapshot_id` cannot say.
+    pub fn is_outdated(&self, now: jiff::Timestamp) -> bool {
+        self.valid_until
+            .as_deref()
+            .and_then(|until| until.parse::<jiff::Timestamp>().ok())
+            .is_some_and(|until| until <= now)
     }
 }
 
@@ -816,6 +830,26 @@ mod tests {
         // length and says nothing about boundaries, so this used to panic.
         assert_eq!(dated("\u{c791}\u{b144}").year(), Some("\u{c791}\u{b144}"));
         assert_eq!(Album::default().year(), None);
+    }
+
+    /// Only a date the server named, and that has passed, makes a playlist
+    /// one to read again.
+    #[test]
+    fn a_smart_playlist_is_outdated_once_its_date_has_passed() {
+        let now = "2026-12-25T12:00:00Z".parse().unwrap();
+        for (until, outdated) in [
+            (None, false),
+            (Some("soon"), false),
+            (Some("2026-12-25T11:59:59.123456789Z"), true),
+            (Some("2026-12-25T13:30:00+02:00"), true),
+            (Some("2026-12-25T12:00:05Z"), false),
+        ] {
+            let playlist = Playlist {
+                valid_until: until.map(Into::into),
+                ..Playlist::default()
+            };
+            assert_eq!(playlist.is_outdated(now), outdated, "{until:?}");
+        }
     }
 
     #[test]

@@ -171,7 +171,8 @@ Playback and navigation shortcuts on those keys remain available from song
 rows and other controls.
 
 Choose **Refresh** in a playlist's **…** menu to read it from the server
-again, for instance after another app changed it.
+again, for instance after another app changed it. An open playlist also picks
+up such changes by itself after a few minutes.
 
 ## Middle-click autoscroll
 

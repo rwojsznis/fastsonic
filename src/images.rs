@@ -125,6 +125,11 @@ pub fn scaled_uri(url: &str, pixels: u32) -> String {
 
 const SCALED: &str = "#fastsonic-px=";
 
+/// The artwork a [`scaled_uri`] is a copy of.
+pub fn copied_artwork(uri: &str) -> &str {
+    parse_scaled(uri).map_or(uri, |(url, _)| url)
+}
+
 /// The artwork URL and pixel size in a [`scaled_uri`].
 fn parse_scaled(uri: &str) -> Option<(&str, u32)> {
     let (url, pixels) = uri.rsplit_once(SCALED)?;
@@ -205,6 +210,10 @@ pub struct ArtLoader {
     /// The last upload stands in for the new cover until its first
     /// server rendition arrives. A single preview bounds the GPU cost.
     upload: Arc<Mutex<Option<(String, egui::TextureHandle)>>>,
+    /// For a cover that took another's place, by its [`artwork`], the
+    /// request of that other one, which is painted until the new cover has a
+    /// copy of its own.
+    replaced: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl ArtLoader {
@@ -217,6 +226,7 @@ impl ArtLoader {
         let _ = std::fs::create_dir_all(&cache_dir);
         Self {
             upload: Arc::default(),
+            replaced: Arc::default(),
             inner: Arc::new(Inner {
                 entries: Mutex::new(HashMap::new()),
                 textures: Mutex::new(HashMap::new()),
@@ -234,6 +244,10 @@ impl ArtLoader {
     /// cleared at sign-out, like the one the API client holds.
     pub fn set_credentials(&self, credentials: Option<Credentials>) {
         *self.upload.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        self.replaced
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         *self
             .inner
             .credentials
@@ -242,9 +256,45 @@ impl ArtLoader {
     }
 
     pub fn show_upload(&self, images: &[crate::api::models::Image], preview: egui::TextureHandle) {
-        *self.upload.lock().unwrap_or_else(|p| p.into_inner()) = images
+        let upload = images
             .first()
             .map(|image| (artwork(&image.url).into_owned(), preview));
+        if let Some((key, _)) = &upload {
+            // The upload is the cover now, not whatever came before it.
+            self.replaced
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(key);
+        }
+        *self.upload.lock().unwrap_or_else(|p| p.into_inner()) = upload;
+    }
+
+    /// Lets the cover at `old` stand in for the one at `new` until that has
+    /// a copy of its own. A server names a playlist's cover anew when its
+    /// songs change, and the placeholder must not show in between.
+    pub fn replace_cover(&self, old: &str, new: &str) {
+        let key = artwork(new);
+        if key == artwork(old) {
+            return;
+        }
+        let shown = self.has_copy(old) || self.uploaded(old).is_some();
+        let mut replaced = self.replaced.lock().unwrap_or_else(|p| p.into_inner());
+        // One replaced before it was ever painted passes on its stand-in.
+        let stand_in = if shown {
+            None
+        } else {
+            replaced.remove(artwork(old).as_ref())
+        };
+        replaced.insert(key.into_owned(), stand_in.unwrap_or_else(|| old.into()));
+    }
+
+    /// The request of the cover that the one at `url` took the place of.
+    pub fn replaced_cover(&self, url: &str) -> Option<String> {
+        self.replaced
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(artwork(url).as_ref())
+            .cloned()
     }
 
     /// Navidrome can reuse a cover ID for changes in the same second.
@@ -254,6 +304,10 @@ impl ArtLoader {
             return;
         };
         *self.upload.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        self.replaced
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(artwork(url).as_ref());
         for size in crate::api::subsonic::convert::ART_REQUEST_SIZES {
             let request = art_url(id, size);
             self.discard(&request);
@@ -273,6 +327,12 @@ impl ArtLoader {
     }
 
     pub fn upload_preview(&self, url: &str) -> Option<egui::TextureHandle> {
+        self.uploaded(url)
+            .or_else(|| self.uploaded(&self.replaced_cover(url)?))
+    }
+
+    /// The preview of the last upload, if that is the cover at `url`.
+    fn uploaded(&self, url: &str) -> Option<egui::TextureHandle> {
         let upload = self.upload.lock().unwrap_or_else(|p| p.into_inner());
         let (key, preview) = upload.as_ref()?;
         (artwork(url) == key.as_str()).then(|| preview.clone())
@@ -535,21 +595,24 @@ impl ArtLoader {
     /// for one `pixels` wide, while that one is made: a cover changing size,
     /// one asked of the server at a new size, or one whose bytes are coming
     /// back from the disk for another size, shows its last picture instead
-    /// of the placeholder.
+    /// of the placeholder. One that took another's place shows that one.
     pub fn nearest_copy(&self, url: &str, pixels: u32) -> Option<String> {
-        let textures = self
-            .inner
-            .textures
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        nearest(
-            textures
-                .get(artwork(url).as_ref())?
-                .keys()
-                .map(String::as_str),
-            pixels,
-        )
-        .map(str::to_string)
+        let copy_of = |url: &str| {
+            let textures = self
+                .inner
+                .textures
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            nearest(
+                textures
+                    .get(artwork(url).as_ref())?
+                    .keys()
+                    .map(String::as_str),
+                pixels,
+            )
+            .map(str::to_string)
+        };
+        copy_of(url).or_else(|| copy_of(&self.replaced_cover(url)?))
     }
 
     /// Whether a copy of `url`'s artwork is on the GPU.
@@ -1727,6 +1790,79 @@ mod tests {
         std::fs::write(&path, "invalid").unwrap();
         assert!(CoverUpload::read(&ctx, &path).is_err());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A playlist's cover under a new id keeps the old picture up until its
+    /// own is painted, however often the id changes before that.
+    #[test]
+    fn a_replaced_cover_stands_in_until_the_new_one_is_painted() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let dir = std::env::temp_dir().join(format!("fastsonic-replaced-{}", std::process::id()));
+        let art = local_loader(&runtime, &dir);
+        let [first, second, third] = ["pl-1_a", "pl-1_b", "pl-1_c"].map(|id| art_url(id, 64));
+        let copy = |url: &str| scaled_uri(url, 64);
+        let paint = |url: &str| art.note_texture(url, &copy(url), 64, 64);
+        paint(&first);
+        art.replace_cover(&first, &second);
+        assert_eq!(art.nearest_copy(&second, 64), Some(copy(&first)));
+        assert_eq!(copied_artwork(&copy(&first)), first);
+
+        art.replace_cover(&second, &third);
+        assert_eq!(
+            art.nearest_copy(&third, 64),
+            Some(copy(&first)),
+            "the second was never painted"
+        );
+        paint(&third);
+        assert_eq!(art.nearest_copy(&third, 64), Some(copy(&third)));
+
+        art.replace_cover(&third, &art_url("pl-1_c", 640));
+        assert_eq!(
+            art.replaced_cover(&third),
+            Some(first),
+            "another size of the same cover replaces nothing"
+        );
+        art.set_credentials(None);
+        assert_eq!(art.replaced_cover(&third), None, "signed out");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An uploaded cover shows its preview until the server's copy is
+    /// there: never the cover it replaced, even under an id that cover had,
+    /// and still after an edit gives it another one.
+    #[test]
+    fn an_upload_stands_in_for_its_cover_and_nothing_older_does() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let dir = std::env::temp_dir().join(format!("fastsonic-uploaded-{}", std::process::id()));
+        let art = local_loader(&runtime, &dir);
+        let ctx = egui::Context::default();
+        let preview = ctx.load_texture(
+            "upload",
+            egui::ColorImage::filled([8, 8], egui::Color32::RED),
+            COVER_TEXTURE,
+        );
+        let [composed, uploaded, edited, again] =
+            ["pl-1_a", "pl-1_b", "pl-1_c", "pl-1_d"].map(|id| art_url(id, 64));
+        art.note_texture(&composed, &scaled_uri(&composed, 64), 64, 64);
+        art.replace_cover(&composed, &uploaded);
+        art.invalidate_cover(Some(&ctx), &uploaded);
+        assert_eq!(art.nearest_copy(&uploaded, 64), None);
+        art.replace_cover(&composed, &uploaded);
+        art.show_upload(
+            &crate::api::subsonic::convert::art_images_for("pl-1_b"),
+            preview.clone(),
+        );
+        assert_eq!(art.nearest_copy(&uploaded, 64), None);
+        let shown = |url: &str| art.upload_preview(url).map(|texture| texture.id());
+        assert_eq!(shown(&uploaded), Some(preview.id()));
+
+        art.replace_cover(&uploaded, &edited);
+        assert_eq!(art.nearest_copy(&edited, 64), None);
+        assert_eq!(shown(&edited), Some(preview.id()));
+        assert_eq!(shown(&composed), None);
+        art.replace_cover(&edited, &again);
+        assert_eq!(shown(&again), Some(preview.id()), "none was painted since");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -3335,6 +3471,52 @@ mod tests {
             &[scaled_uri("sonic:art:128:next", 64)],
             |ui| cover(ui, next),
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A playlist's cover under a new id leaves the old one showing while
+    /// its own is made, not the placeholder, and for no longer.
+    #[test]
+    fn a_replaced_cover_shows_the_old_one_until_its_own_is_made() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let dir = std::env::temp_dir().join(format!("fastsonic-renamed-{}", std::process::id()));
+        let loader = backdrop_loader(&runtime, dir.clone());
+        let ctx = scaling_ctx(&loader);
+        let [old, new] = ["sonic:art:64:pl-1_a", "sonic:art:64:pl-1_b"];
+        // A 56 point cover asks for 128 pixels.
+        cached_png(&loader, "sonic:art:128:pl-1_a", [20, 30, 40]);
+        cached_png(&loader, "sonic:art:128:pl-1_b", [200, 30, 40]);
+        let palette = crate::theme::Palette::dark();
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(56.0, 56.0));
+        let cover = |ui: &mut egui::Ui, url: &str| {
+            let icon = crate::theme::Icon::Music;
+            crate::ui::widgets::paint_cover(
+                ui,
+                &palette,
+                Some(url),
+                rect,
+                6.0,
+                icon,
+                Some(&loader),
+            );
+        };
+        let paint = |url: &str| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| cover(ui, url));
+            output.textures_delta.clear();
+            painted_textures(&output.shapes)
+        };
+        let [shown, made] =
+            ["a", "b"].map(|id| scaled_uri(&format!("sonic:art:128:pl-1_{id}"), 64));
+        paint_until_made(&runtime, &ctx, std::slice::from_ref(&shown), |ui| {
+            cover(ui, old)
+        });
+        loader.replace_cover(old, new);
+        assert_eq!(paint(new), [texture_named(&ctx, &shown).unwrap()]);
+        assert!(!loader.has_copy(new), "counted as the old cover's copy");
+        paint_until_made(&runtime, &ctx, std::slice::from_ref(&made), |ui| {
+            cover(ui, new)
+        });
+        assert_eq!(paint(new), [texture_named(&ctx, &made).unwrap()]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

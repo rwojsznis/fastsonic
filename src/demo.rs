@@ -461,6 +461,7 @@ fn playlist(index: usize, songs: &[Track]) -> Playlist {
         // `changed`, which is the nearest thing to a snapshot id: it moves
         // whenever the contents do.
         snapshot_id: Some("2026-08-30T18:12:04Z".into()),
+        valid_until: None,
         tracks: Some(TrackCount {
             total: playlist_songs(index, songs).len() as u32,
         }),
@@ -3436,6 +3437,93 @@ mod tests {
         page.items.set_cached(Vec::new());
         assert!(says_empty(&ctx, &mut app));
         assert!(loading_skeletons(&ctx, &mut app, loading_playlist).is_empty());
+        app.backend.shutdown();
+    }
+
+    /// A playlist that changed elsewhere shows its new rows in the view the
+    /// listener has of it: the same filter, sort and scroll position, and
+    /// the same songs picked, wherever they are now.
+    #[test]
+    fn a_changed_playlist_keeps_its_view_and_picked_songs() {
+        use crate::model::{FreshPlaylist, SortColumn, TableSort};
+        let (ctx, mut app) = accessible_app("changed-playlist-view");
+        let key = Page::Playlist("pl1".into());
+        app.open(key.clone());
+        let sort = TableSort {
+            column: SortColumn::Title,
+            ascending: false,
+        };
+        app.table_sorts.insert(key.clone(), sort);
+        // All of them but "Pelota".
+        app.playlist_pages.get_mut("pl1").unwrap().filter = "s".into();
+        app.restore_scroll = Some((key.encode(), 120.0));
+        accessible_frame(&ctx, &mut app, vec![]);
+        accessible_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::A,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }],
+        );
+        app.selection.as_mut().unwrap().2.rows = [1, 3].into_iter().collect();
+
+        let shown = |app: &App| -> Vec<String> {
+            let rows = &app.playlist_pages["pl1"].items.items;
+            let (page, drawn) = app.drawn_rows.as_ref().unwrap();
+            assert_eq!(*page, key);
+            drawn
+                .iter()
+                .map(|place| rows[*place].playable().unwrap().uri().to_string())
+                .collect()
+        };
+        let picked = |app: &App| -> Vec<String> {
+            let shown = shown(app);
+            app.picked_rows(&key)
+                .into_iter()
+                .flatten()
+                .map(|row| shown[*row].clone())
+                .collect()
+        };
+        let refresh = |app: &mut App, rows: Vec<PlaylistItem>| {
+            let page = app.playlist_pages.get_mut("pl1").unwrap();
+            page.fresh = Some(FreshPlaylist {
+                generation: page.generation,
+                playlist: page.playlist.get().unwrap().clone(),
+                rows,
+                cover_repicked: false,
+            });
+            app.background_frame(&ctx);
+            accessible_frame(&ctx, app, vec![]);
+        };
+        let picks = picked(&app);
+        assert_eq!(picks.len(), 2);
+        let held = app.playlist_pages["pl1"].items.items.clone();
+        let song = |id: &str| Track {
+            id: Some(id.into()),
+            uri: track_uri(id),
+            name: format!("Zephyrs {id}"),
+            ..Track::default()
+        };
+
+        let mut rows = playlist_rows(vec![song("new1"), song("new2")]);
+        rows.extend(held.iter().cloned());
+        refresh(&mut app, rows.clone());
+        assert_eq!(
+            shown(&app)[..2],
+            [track_uri("new2"), track_uri("new1")],
+            "still sorted by title, last first"
+        );
+        assert_eq!(picked(&app), picks, "found again two rows further down");
+        assert_eq!(shown(&app).len(), rows.len() - 1, "still filtered");
+        assert_eq!(app.page_scroll, Some((key.encode(), 120.0)));
+
+        rows.retain(|row| row.playable().unwrap().uri() != picks[0]);
+        refresh(&mut app, rows);
+        assert_eq!(picked(&app), picks[1..], "a song that left is let go");
         app.backend.shutdown();
     }
 

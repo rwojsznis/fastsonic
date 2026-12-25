@@ -185,7 +185,9 @@ fn paint_nearest_copy(ui: &Ui, cover: CoverAt<'_>, art: Option<&crate::images::A
         return false;
     };
     let [width, height] = [texture.size.x, texture.size.y].map(|side| side.round() as usize);
-    art.note_texture(cover.url, &uri, width, height);
+    // Counted under the artwork it is a copy of, which is another's while a
+    // replaced cover stands in.
+    art.note_texture(crate::images::copied_artwork(&uri), &uri, width, height);
     paint_cover_texture(ui, texture, cover.rect, cover.corner);
     true
 }

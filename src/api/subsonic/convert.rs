@@ -503,6 +503,11 @@ pub fn playlist(playlist: &SubsonicPlaylist) -> Playlist {
         // `changed` is the nearest thing Subsonic has to a snapshot: it moves
         // whenever the contents do, so a stale view can be noticed.
         snapshot_id: playlist.changed.clone(),
+        // OpenSubsonic lets a server send it empty where it has none.
+        valid_until: playlist
+            .valid_until
+            .clone()
+            .filter(|until| !until.is_empty()),
         tracks: Some(TrackCount {
             total: playlist.song_count.unwrap_or_default().max(0) as u32,
         }),
@@ -902,6 +907,23 @@ mod tests {
             converted.snapshot_id.as_deref(),
             Some("2026-09-01T22:02:00Z")
         );
+        assert_eq!(converted.valid_until, None);
+    }
+
+    /// A server may name every field it knows, and leave empty the date that
+    /// only a smart playlist has.
+    #[test]
+    fn an_empty_validity_date_is_none() {
+        for (sent, kept) in [
+            ("", None),
+            ("2026-09-01T22:02:05Z", Some("2026-09-01T22:02:05Z")),
+        ] {
+            let converted = playlist(&SubsonicPlaylist {
+                valid_until: Some(sent.into()),
+                ..SubsonicPlaylist::default()
+            });
+            assert_eq!(converted.valid_until.as_deref(), kept);
+        }
     }
 
     #[test]

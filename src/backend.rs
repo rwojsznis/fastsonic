@@ -158,6 +158,16 @@ pub enum ApiRequest {
         offset: u32,
         generation: u64,
     },
+    /// Every playlist as the server lists it: when it last changed, how
+    /// many songs it has and its cover, with none of its songs read.
+    ListedPlaylists {
+        generation: u64,
+    },
+    /// A playlist's details and all of its rows, from one read.
+    WholePlaylist {
+        id: String,
+        generation: u64,
+    },
     CreatePlaylist {
         name: String,
         public: bool,
@@ -292,6 +302,8 @@ impl ApiRequest {
                 | Self::AlbumShelf { .. }
                 | Self::MyPlaylists { .. }
                 | Self::PlaylistSample { .. }
+                | Self::ListedPlaylists { .. }
+                | Self::WholePlaylist { .. }
                 | Self::NowPlaying { .. }
         )
     }
@@ -357,6 +369,15 @@ pub enum ApiResponse {
         id: String,
         generation: u64,
         result: ApiResult<Page<PlaylistItem>>,
+    },
+    ListedPlaylists {
+        generation: u64,
+        result: ApiResult<Vec<Playlist>>,
+    },
+    WholePlaylist {
+        id: String,
+        generation: u64,
+        result: ApiResult<(Playlist, Vec<PlaylistItem>)>,
     },
     PlaylistCreated(ApiResult<Playlist>),
     PlaylistCover {
@@ -1647,6 +1668,15 @@ async fn handle(
             generation,
         } => ApiResponse::PlaylistSample {
             result: client.playlist_items(&id, offset, PLAYLIST_PAGE_SIZE).await,
+            id,
+            generation,
+        },
+        ApiRequest::ListedPlaylists { generation } => ApiResponse::ListedPlaylists {
+            generation,
+            result: client.my_playlists(0, 0).await.map(|page| page.items),
+        },
+        ApiRequest::WholePlaylist { id, generation } => ApiResponse::WholePlaylist {
+            result: client.whole_playlist(&id).await,
             id,
             generation,
         },

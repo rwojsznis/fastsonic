@@ -926,7 +926,9 @@ pub fn table(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
         entry.visible.len(),
         table.items_revision
     );
+    app.find_moved_rows(&table.page, &view, &entry.visible);
     app.keep_picked_rows_for(&table.page, &view);
+    app.drawn_rows = Some((table.page.clone(), Arc::clone(&entry.visible)));
     let picked: std::collections::BTreeSet<usize> =
         app.picked_rows(&table.page).cloned().unwrap_or_default();
     let picked_songs: Vec<PlayableItem> = picked

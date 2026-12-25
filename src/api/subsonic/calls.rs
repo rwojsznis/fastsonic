@@ -559,6 +559,16 @@ impl SubsonicClient {
         Ok(convert::slice(&items, offset, limit))
     }
 
+    /// `ApiRequest::WholePlaylist`: the details and every row, which is what
+    /// one call answers anyway.
+    pub async fn whole_playlist(&self, id: &str) -> Result<(Playlist, Vec<PlaylistItem>)> {
+        let playlist = self.get_playlist(id).await?;
+        Ok((
+            convert::playlist(&playlist.playlist),
+            convert::playlist_items(&playlist.entry),
+        ))
+    }
+
     /// `ApiRequest::CreatePlaylist`. Subsonic creates a playlist with its
     /// songs; the name is all `createPlaylist` takes, so the description
     /// and visibility follow in a second call.

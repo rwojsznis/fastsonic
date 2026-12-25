@@ -101,6 +101,11 @@ It keeps results in memory and stops polling when hidden.
   (`songIndexToRemove`) of the selected copies.
 - To **move or insert songs**, Fastsonic rereads the playlist and sends
   the full song order to `createPlaylist`, keeping the same ID and name.
+- To **keep the playlist on screen current**, Fastsonic calls `getPlaylists`
+  every five minutes, and when you play from it, at most once a minute. It
+  rereads the playlist only if its change time or song count differs, or if it
+  is a smart playlist past its `validUntil`. Checks stop while the window is
+  hidden.
 
 ### Navidrome playlist covers
 

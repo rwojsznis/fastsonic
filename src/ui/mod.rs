@@ -307,7 +307,10 @@ pub(crate) fn page_tint(app: &mut App) -> Option<Color32> {
         return None;
     }
     match image {
-        Some(url) => app.tint_for(Some(&url)).or_else(|| app.now_playing_tint()),
+        Some(url) => app
+            .tint_for(Some(&url))
+            .or_else(|| app.replaced_tint(&url))
+            .or_else(|| app.now_playing_tint()),
         None => app.now_playing_tint(),
     }
 }

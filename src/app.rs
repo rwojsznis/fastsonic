@@ -542,6 +542,8 @@ pub struct App {
     /// The page it belongs to, what that page's list looked like when the
     /// rows were picked, and the rows.
     pub selection: Option<(Page, String, RowSelection)>,
+    /// Which of its page's items each row of the last table drawn showed.
+    pub drawn_rows: Option<(Page, std::sync::Arc<[usize]>)>,
     pub table_sorts: HashMap<Page, TableSort>,
     /// User ids resolved to display names; `None` while unknown, so an id
     /// is asked about only once per run.
@@ -846,6 +848,7 @@ impl App {
             autoscroll: crate::autoscroll::Autoscroll::default(),
             motion: crate::motion::Motion::default(),
             selection: None,
+            drawn_rows: None,
             table_sorts: session
                 .sorts
                 .iter()
@@ -1661,6 +1664,16 @@ impl App {
             });
         }
         None
+    }
+
+    /// The colour of the cover that `url`'s took the place of, until its
+    /// own is known.
+    pub(crate) fn replaced_tint(&self, url: &str) -> Option<Color32> {
+        if self.accent_missing.contains(url) {
+            return None;
+        }
+        let replaced = self.backend.art().replaced_cover(url)?;
+        self.accents.get(&replaced).copied()
     }
 
     /// How long until the next read of a cover whose colour could not be
@@ -2669,6 +2682,7 @@ impl App {
         }
 
         self.poll_listeners(ctx);
+        self.poll_open_playlist(ctx, now);
 
         if let Some(typed) = self.search.typed_at {
             if typed.elapsed() >= SEARCH_DEBOUNCE {
@@ -4092,6 +4106,7 @@ impl App {
                     playlist.items.loading = true;
                     playlist.cache_complete = false;
                     playlist.pending_cache = None;
+                    playlist.checked_at = None;
                     self.backend.api(ApiRequest::Playlist {
                         id: id.clone(),
                         generation: playlist.generation,
@@ -4581,9 +4596,9 @@ impl App {
                 let mut adders: Vec<String> = Vec::new();
                 if let Some(page) = self.playlist_pages.get_mut(&id) {
                     match result {
-                        Ok(_) if page.cache_complete => {
-                            // A page in flight from before the cache
-                            // adopted; the list is already whole.
+                        _ if page.cache_complete => {
+                            // A page in flight from before the list was
+                            // taken whole, from the disk or a check.
                         }
                         Ok(items) => {
                             flags = starred_flags(&items.items);
@@ -4617,20 +4632,12 @@ impl App {
                 self.note_saved(flags);
                 self.request_user_names(adders);
                 self.settle_playlist_edits(&id);
-                // The whole list is here; remember it under its snapshot.
-                if let Some(page) = self.playlist_pages.get(&id)
-                    && page.items.is_complete()
-                    && !page.cache_complete
-                    && let Some(snapshot) = page
-                        .playlist
-                        .get()
-                        .and_then(|playlist| playlist.snapshot_id.clone())
+                if self
+                    .playlist_pages
+                    .get(&id)
+                    .is_some_and(|page| page.items.is_complete() && !page.cache_complete)
                 {
-                    self.backend.send(Command::StorePlaylistCache {
-                        id: id.clone(),
-                        snapshot,
-                        items: page.items.items.clone(),
-                    });
+                    self.store_whole_playlist(&id);
                 }
                 // A sorted table means the whole list, not the loaded part.
                 if self.table_sorts.contains_key(&Page::Playlist(id.clone())) {
@@ -4663,6 +4670,14 @@ impl App {
                 }
                 self.request_user_names(adders);
             }
+            ApiResponse::ListedPlaylists { generation, result } => {
+                self.playlists_listed(generation, result);
+            }
+            ApiResponse::WholePlaylist {
+                id,
+                generation,
+                result,
+            } => self.playlist_reread(&id, generation, result),
             ApiResponse::PlaylistCreated(result) => {
                 self.playlist_busy = false;
                 match result {
@@ -5389,6 +5404,9 @@ impl App {
             shuffle: shuffle.then_some(true),
             at: Instant::now(),
         });
+        if let Some(context) = request.context_uri.clone() {
+            self.check_played_playlist(&context);
+        }
         if !self.local.connected {
             self.queued_play = Some(request);
             return;
@@ -5414,54 +5432,72 @@ impl App {
     /// many songs as the server counts; anything else is discarded, never
     /// shown.
     fn try_adopt_playlist_cache(&mut self, id: &str) {
-        let mut flags = Vec::new();
-        let mut adders: Vec<String> = Vec::new();
-        if let Some(page) = self.playlist_pages.get_mut(id) {
-            // A cache read before an edit still on its way is older than
-            // the rows on screen.
-            if page.pending_writes > 0 {
-                page.pending_cache = None;
-                return;
-            }
-            let Some((snapshot_now, total)) = page
-                .playlist
-                .get()
-                .and_then(|playlist| Some((playlist.snapshot_id.clone()?, playlist.track_total())))
-            else {
-                return;
-            };
-            match &page.pending_cache {
-                // `changed` moves with every edit, but only to the second; a
-                // cache with the wrong number of songs cannot be the list.
-                Some((held, items)) if *held == snapshot_now && items.len() == total as usize => {}
-                Some(_) => {
-                    // The playlist changed since; the cache is history, and
-                    // the live request establishes the rows and their order.
-                    page.pending_cache = None;
-                    return;
-                }
-                None => return,
-            }
-            if page.items.is_complete() || page.cache_complete {
-                page.pending_cache = None;
-                return;
-            }
-            let Some((_, items)) = page.pending_cache.take() else {
-                return;
-            };
-            flags = starred_flags(&items);
-            adders = items
-                .iter()
-                .filter_map(|item| item.added_by.as_ref()?.id.clone())
-                .filter(|id| !id.is_empty())
-                .collect();
-            page.contributors.extend(adders.iter().cloned());
-            page.items.set_cached(items);
-            page.cache_complete = true;
+        let Some(page) = self.playlist_pages.get_mut(id) else {
+            return;
+        };
+        // A cache read before an edit still on its way is older than the
+        // rows on screen.
+        if page.pending_writes > 0 {
+            page.pending_cache = None;
+            return;
         }
+        let Some((snapshot_now, total)) = page
+            .playlist
+            .get()
+            .and_then(|playlist| Some((playlist.snapshot_id.clone()?, playlist.track_total())))
+        else {
+            return;
+        };
+        let Some((held, items)) = page.pending_cache.take() else {
+            return;
+        };
+        // `changed` moves with every edit, but only to the second; a cache
+        // with the wrong number of songs cannot be the list. A playlist
+        // changed since makes the cache history, and the live request
+        // establishes the rows and their order.
+        if held == snapshot_now
+            && items.len() == total as usize
+            && !page.items.is_complete()
+            && !page.cache_complete
+        {
+            self.take_whole_playlist(id, items);
+        }
+    }
+
+    /// Takes a playlist's whole list as its rows, with nothing of it left to
+    /// read.
+    fn take_whole_playlist(&mut self, id: &str, items: Vec<crate::api::models::PlaylistItem>) {
+        let Some(page) = self.playlist_pages.get_mut(id) else {
+            return;
+        };
+        let flags = starred_flags(&items);
+        let adders: Vec<String> = items
+            .iter()
+            .filter_map(|item| item.added_by.as_ref()?.id.clone())
+            .filter(|id| !id.is_empty())
+            .collect();
+        page.contributors.extend(adders.iter().cloned());
+        page.items.set_cached(items);
+        page.cache_complete = true;
         self.note_saved(flags);
         self.request_user_names(adders);
         self.settle_playlist_edits(id);
+    }
+
+    /// Remembers a playlist's whole list on disk, under its snapshot.
+    fn store_whole_playlist(&self, id: &str) {
+        if let Some(page) = self.playlist_pages.get(id)
+            && let Some(snapshot) = page
+                .playlist
+                .get()
+                .and_then(|playlist| playlist.snapshot_id.clone())
+        {
+            self.backend.send(Command::StorePlaylistCache {
+                id: id.to_string(),
+                snapshot,
+                items: page.items.items.clone(),
+            });
+        }
     }
 
     /// Play what was playing when the app last closed, with the queue that
@@ -5925,6 +5961,7 @@ impl App {
                     self.play_request(request, false);
                     self.played_row = played;
                     if !radio {
+                        self.check_played_playlist(&context_uri);
                         self.note_recent_context(&context_uri);
                         self.assumed_context = Some(AssumedContext {
                             uri: context_uri,
@@ -6963,6 +7000,22 @@ impl App {
         }
     }
 
+    /// Picks the songs a playlist's refresh moved, whose selection holds
+    /// their places in the list, where the table shows them now: `visible`
+    /// is the place each row shows.
+    pub fn find_moved_rows(&mut self, page: &Page, view: &str, visible: &[usize]) {
+        let Some((_, _, moved)) = self
+            .selection
+            .take_if(|(owner, seen, _)| owner == page && seen == crate::model::MOVED_ROWS)
+        else {
+            return;
+        };
+        let rows = (0..visible.len())
+            .filter(|row| moved.rows.contains(&visible[*row]))
+            .collect();
+        self.pick_rows(page, view, rows);
+    }
+
     /// Applies a single, toggle, or range row selection.
     ///
     /// `len` bounds ranges if rows changed after the anchor was set.
@@ -7158,6 +7211,7 @@ impl App {
         page.tail_checked = false;
         page.cache_complete = false;
         page.pending_cache = None;
+        page.checked_at = None;
     }
 
     /// Whether this account may change the playlist's songs.
@@ -8255,10 +8309,12 @@ fn cap_uris_around(uris: &[String], index: u32) -> (Vec<String>, u32) {
 }
 
 mod playlist_editor;
+mod playlist_refresh;
 mod radio;
 
 #[cfg(test)]
 mod tests {
+    use super::playlist_refresh::{PLAYLIST_CHECK, PLAYLIST_PLAY_CHECK};
     use super::*;
 
     #[test]
@@ -14858,6 +14914,627 @@ mod tests {
         }
         let page = &app.playlist_pages["p"];
         assert_eq!(page.playlist.get().map(Playlist::track_total), Some(1));
+        app.backend.shutdown();
+    }
+
+    /// The playlist "mix" as the server describes it when it last changed at
+    /// `snapshot`.
+    fn mix(snapshot: &str, songs: usize) -> Playlist {
+        Playlist {
+            id: "mix".into(),
+            uri: "sonic:playlist:mix".into(),
+            name: "Mix".into(),
+            owner: crate::api::models::Owner {
+                id: Some("me".into()),
+                ..Default::default()
+            },
+            images: convert::art_images_for(&format!("pl-mix_{snapshot}")),
+            snapshot_id: Some(snapshot.into()),
+            tracks: Some(crate::api::models::TrackCount {
+                total: songs as u32,
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// An app showing "mix", which came in at the time answered here.
+    fn app_showing_mix(songs: &[&str]) -> (App, egui::Context, Instant) {
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+        app.auth = AuthStatus::Connected {
+            username: "me".into(),
+        };
+        app.user = Some(User {
+            id: "me".into(),
+            ..Default::default()
+        });
+        app.open(Page::Playlist("mix".into()));
+        let generation = app.playlist_pages["mix"].generation;
+        app.handle_api(ApiResponse::Playlist {
+            id: "mix".into(),
+            generation,
+            result: Ok(mix("monday", songs.len())),
+        });
+        app.handle_api(playlist_rows("mix", generation, songs));
+        let ctx = egui::Context::default();
+        let now = Instant::now();
+        app.poll_open_playlist(&ctx, now);
+        app.backend.asked_api();
+        (app, ctx, now)
+    }
+
+    /// What was asked about playlists since the last call.
+    fn playlist_reads(app: &App) -> Vec<&'static str> {
+        app.backend
+            .asked_api()
+            .into_iter()
+            .filter_map(|request| match request {
+                ApiRequest::Playlist { .. } => Some("details"),
+                ApiRequest::PlaylistItems { .. } => Some("rows"),
+                ApiRequest::ListedPlaylists { .. } => Some("check"),
+                ApiRequest::WholePlaylist { .. } => Some("whole"),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The list of playlists with `mix` in it.
+    fn listed_with(mix: Playlist, generation: u64) -> ApiResponse {
+        let other = Playlist {
+            id: "other".into(),
+            snapshot_id: Some("elsewhere".into()),
+            images: convert::art_images_for("pl-other"),
+            ..Default::default()
+        };
+        ApiResponse::ListedPlaylists {
+            generation,
+            result: Ok(vec![other, mix]),
+        }
+    }
+
+    /// Answers the last check of "mix", or the read that followed it.
+    fn answer_mix_check(app: &mut App, listed: Playlist) {
+        let generation = app.playlist_pages["mix"].generation;
+        app.handle_api(listed_with(listed, generation));
+    }
+
+    fn answer_mix_read(app: &mut App, read: Playlist, songs: &[&str]) {
+        let generation = app.playlist_pages["mix"].generation;
+        let ApiResponse::PlaylistItems { result, .. } = playlist_rows("mix", generation, songs)
+        else {
+            unreachable!()
+        };
+        app.handle_api(ApiResponse::WholePlaylist {
+            id: "mix".into(),
+            generation,
+            result: Ok((read, result.unwrap().items)),
+        });
+    }
+
+    fn held_mix(app: &App) -> &Playlist {
+        app.playlist_pages["mix"].playlist.get().unwrap()
+    }
+
+    /// An open playlist is checked every few minutes, and read again, whole
+    /// and once, only when the server says it changed: by when it did, or by
+    /// how many songs it has.
+    #[test]
+    fn an_open_playlist_follows_a_change_made_elsewhere() {
+        let (mut app, ctx, start) = app_showing_mix(&["sonic:track:old"]);
+        let second = Duration::from_secs(1);
+        app.poll_open_playlist(&ctx, start + PLAYLIST_CHECK - second);
+        assert!(playlist_reads(&app).is_empty(), "just read");
+        app.poll_open_playlist(&ctx, start + PLAYLIST_CHECK);
+        app.poll_open_playlist(&ctx, start + PLAYLIST_CHECK + second);
+        assert_eq!(playlist_reads(&app), ["check"], "once while it is due");
+        answer_mix_check(&mut app, mix("monday", 1));
+        assert!(playlist_reads(&app).is_empty(), "nothing changed");
+
+        // Neither a failure nor a server that does not list it says so.
+        for result in [
+            Err(crate::api::subsonic::ApiError::NotSignedIn),
+            Ok(Vec::new()),
+        ] {
+            app.handle_api(ApiResponse::ListedPlaylists {
+                generation: app.playlist_pages["mix"].generation,
+                result,
+            });
+        }
+        assert!(playlist_reads(&app).is_empty());
+        assert!(app.toasts.is_empty(), "and nobody is told");
+
+        let due = start + PLAYLIST_CHECK * 2;
+        app.poll_open_playlist(&ctx, due);
+        assert_eq!(playlist_reads(&app), ["check"]);
+        answer_mix_check(&mut app, mix("tuesday", 1));
+        assert_eq!(playlist_reads(&app), ["whole"]);
+        assert_eq!(shown_playlist_rows(&app, "mix"), ["sonic:track:old"]);
+        answer_mix_read(
+            &mut app,
+            mix("tuesday", 2),
+            &["sonic:track:new", "sonic:track:old"],
+        );
+        app.poll_open_playlist(&ctx, due + second);
+        assert_eq!(
+            shown_playlist_rows(&app, "mix"),
+            ["sonic:track:new", "sonic:track:old"]
+        );
+        assert_eq!(*held_mix(&app), mix("tuesday", 2));
+        assert!(app.playlist_pages["mix"].items.is_complete());
+        app.poll_open_playlist(&ctx, due + PLAYLIST_CHECK - second);
+        assert!(playlist_reads(&app).is_empty(), "until the next check");
+
+        app.poll_open_playlist(&ctx, due + PLAYLIST_CHECK);
+        answer_mix_check(&mut app, mix("tuesday", 3));
+        assert_eq!(playlist_reads(&app), ["check", "whole"], "another count");
+        app.backend.shutdown();
+    }
+
+    /// Playing from the playlist on screen, in its order or a sorted one,
+    /// checks it unless that happened within the last minute.
+    #[test]
+    fn playing_from_an_open_playlist_checks_it() {
+        let song = "sonic:track:song";
+        let uri = "sonic:playlist:mix";
+        for context in [
+            RowContext::Context {
+                uri: uri.into(),
+                editable_playlist: None,
+            },
+            RowContext::View {
+                uris: std::sync::Arc::from([song.to_string()]),
+                context_uri: uri.into(),
+                editable_playlist: None,
+            },
+        ] {
+            let (mut app, ctx, start) = app_showing_mix(&[song]);
+            let play = |app: &mut App| {
+                app.apply(
+                    Action::PlayFromRow {
+                        context: context.clone(),
+                        uri: song.into(),
+                        index: 0,
+                    },
+                    &ctx,
+                );
+                playlist_reads(app)
+            };
+            assert!(play(&mut app).is_empty(), "just read");
+            app.playlist_pages.get_mut("mix").unwrap().checked_at =
+                Some(start - PLAYLIST_PLAY_CHECK);
+            assert_eq!(play(&mut app), ["check"]);
+            assert!(play(&mut app).is_empty(), "just checked");
+            app.open(Page::Home);
+            app.playlist_pages.get_mut("mix").unwrap().checked_at =
+                Some(start - PLAYLIST_PLAY_CHECK);
+            app.backend.asked_api();
+            assert!(play(&mut app).is_empty(), "nobody is looking at it");
+            app.backend.shutdown();
+        }
+    }
+
+    /// Navidrome picks a smart playlist's songs when it is read, and up to
+    /// 0.63 its cover with them. Before 0.60.2 it said that one changed
+    /// whenever it was asked about; since then it says until when the songs
+    /// stay as picked. Either way the playlist is read once a check, and
+    /// nothing on screen moves while it holds the same songs.
+    #[test]
+    fn a_smart_playlist_is_read_once_a_check_and_moves_nothing() {
+        let songs = ["sonic:track:a", "sonic:track:b"];
+        for says_until_when in [false, true] {
+            let read = |check: u32| Playlist {
+                valid_until: says_until_when.then(|| format!("2020-01-0{}T00:00:00Z", check + 1)),
+                ..mix(&format!("read {check}"), 2)
+            };
+            let listed = |check: u32| match says_until_when {
+                true => read(check - 1),
+                false => mix(&format!("listed {check}"), 2),
+            };
+            let (mut app, ctx, start) = app_showing_mix(&songs);
+            let revision = app.playlist_pages["mix"].items.revision;
+            let cover = held_mix(&app).images.clone();
+            for check in 1..4 {
+                let now = start + PLAYLIST_CHECK * check;
+                app.poll_open_playlist(&ctx, now);
+                answer_mix_check(&mut app, listed(check));
+                answer_mix_read(&mut app, read(check), &songs);
+                app.poll_open_playlist(&ctx, now + Duration::from_secs(1));
+                assert_eq!(playlist_reads(&app), ["check", "whole"]);
+                let page = &app.playlist_pages["mix"];
+                assert_eq!(page.items.revision, revision, "the rows stay");
+                assert_eq!(held_mix(&app).images, cover, "and so does the cover");
+            }
+
+            app.poll_open_playlist(&ctx, start + PLAYLIST_CHECK * 4);
+            answer_mix_check(&mut app, listed(4));
+            answer_mix_read(&mut app, read(4), &["sonic:track:c", "sonic:track:a"]);
+            app.poll_open_playlist(&ctx, start + PLAYLIST_CHECK * 4);
+            assert_eq!(
+                shown_playlist_rows(&app, "mix"),
+                ["sonic:track:c", "sonic:track:a"]
+            );
+            assert_eq!(held_mix(&app).images, read(4).images);
+            app.backend.shutdown();
+        }
+    }
+
+    /// A cover changed in another app reaches the open page although the
+    /// songs are the same, with the old one up until it is there: at once,
+    /// or, where the server makes it a while after the change, as soon as
+    /// that lists it, without reading the songs once more.
+    #[test]
+    fn a_cover_changed_elsewhere_reaches_an_open_playlist() {
+        let songs = ["sonic:track:a", "sonic:track:b"];
+        let (mut app, ctx, start) = app_showing_mix(&songs);
+        let revision = app.playlist_pages["mix"].items.revision;
+        let small = |playlist: &Playlist| pick_image(&playlist.images, 64).unwrap().to_string();
+        app.poll_open_playlist(&ctx, start + PLAYLIST_CHECK);
+        answer_mix_check(&mut app, mix("tuesday", 2));
+        answer_mix_read(&mut app, mix("tuesday", 2), &songs);
+        app.poll_open_playlist(&ctx, start + PLAYLIST_CHECK);
+        assert_eq!(playlist_reads(&app), ["check", "whole"]);
+        assert_eq!(*held_mix(&app), mix("tuesday", 2));
+        assert_eq!(
+            app.backend.art().replaced_cover(&small(held_mix(&app))),
+            Some(small(&mix("monday", 2)))
+        );
+
+        let made_later = Playlist {
+            images: mix("later", 2).images,
+            ..mix("tuesday", 2)
+        };
+        let unnamed = Playlist {
+            images: Vec::new(),
+            ..mix("tuesday", 2)
+        };
+        for (check, listed, why) in [
+            (2, &made_later, "listed under another id"),
+            (3, &unnamed, "listed without a cover"),
+        ] {
+            app.poll_open_playlist(&ctx, start + PLAYLIST_CHECK * check);
+            answer_mix_check(&mut app, listed.clone());
+            assert_eq!(playlist_reads(&app), ["check"], "{why}");
+            assert_eq!(*held_mix(&app), made_later, "{why}");
+        }
+        assert_eq!(app.playlist_pages["mix"].items.revision, revision);
+        app.backend.shutdown();
+    }
+
+    /// What is done to the playlist after a check was asked for outranks its
+    /// answers, whichever of them is still on its way: an edit, a saved
+    /// change of its details, or a Refresh.
+    #[test]
+    fn a_check_overtaken_by_the_listener_changes_nothing() {
+        type Overtake = fn(&mut App, &egui::Context);
+        let edit: Overtake = |app, ctx| {
+            app.apply(
+                Action::RemoveFromPlaylist {
+                    playlist_id: "mix".into(),
+                    uris: vec!["sonic:track:b".into()],
+                    positions: Vec::new(),
+                },
+                ctx,
+            );
+        };
+        let settled: Overtake = |app, ctx| {
+            app.apply(
+                Action::RemoveFromPlaylist {
+                    playlist_id: "mix".into(),
+                    uris: vec!["sonic:track:b".into()],
+                    positions: Vec::new(),
+                },
+                ctx,
+            );
+            app.handle_api(ApiResponse::PlaylistItemsChanged {
+                id: "mix".into(),
+                message: String::new(),
+                result: Ok(Some("mine".into())),
+            });
+        };
+        let details: Overtake = |app, _| {
+            app.open_playlist_editor(Box::new(PlaylistEditor::new(&mix("monday", 2))));
+            let generation = app.load_generation;
+            let editor = app.playlist_editor(generation).unwrap();
+            editor.name = "Renamed".into();
+            editor.saving = true;
+            app.handle_api(ApiResponse::PlaylistUpdated {
+                generation,
+                result: Ok(None),
+            });
+        };
+        let refresh: Overtake =
+            |app, ctx| app.apply(Action::Reload(Page::Playlist("mix".into())), ctx);
+
+        let songs = ["sonic:track:a", "sonic:track:b"];
+        for (name, overtake) in [
+            ("an edit", edit),
+            ("a settled edit", settled),
+            ("a saved change", details),
+            ("a refresh", refresh),
+        ] {
+            for step in 0..3 {
+                let (mut app, ctx, start) = app_showing_mix(&songs);
+                let due = start + PLAYLIST_CHECK;
+                app.poll_open_playlist(&ctx, due);
+                let asked = app.playlist_pages["mix"].generation;
+                let answers = [
+                    listed_with(mix("elsewhere", 1), asked),
+                    ApiResponse::WholePlaylist {
+                        id: "mix".into(),
+                        generation: asked,
+                        result: Ok((mix("elsewhere", 0), Vec::new())),
+                    },
+                ];
+                let mut expected = None;
+                for (at, answer) in answers.into_iter().enumerate() {
+                    if at == step {
+                        overtake(&mut app, &ctx);
+                        app.backend.asked_api();
+                        expected = Some((
+                            shown_playlist_rows(&app, "mix"),
+                            app.playlist_pages["mix"].playlist.clone(),
+                        ));
+                    }
+                    app.handle_api(answer);
+                }
+                if step == 2 {
+                    overtake(&mut app, &ctx);
+                    app.backend.asked_api();
+                    expected = Some((
+                        shown_playlist_rows(&app, "mix"),
+                        app.playlist_pages["mix"].playlist.clone(),
+                    ));
+                }
+                app.poll_open_playlist(&ctx, due);
+                assert!(playlist_reads(&app).is_empty(), "{name}, step {step}");
+                assert_eq!(
+                    Some((
+                        shown_playlist_rows(&app, "mix"),
+                        app.playlist_pages["mix"].playlist.clone(),
+                    )),
+                    expected,
+                    "{name}, step {step}"
+                );
+                app.backend.shutdown();
+            }
+        }
+    }
+
+    /// The rows wait for a press, a drag, a menu or a dialog that began over
+    /// the ones on screen, and take their place once it is done.
+    #[test]
+    fn a_changed_playlist_waits_for_what_acts_on_its_rows() {
+        fn press(ctx: &egui::Context, pressed: bool) {
+            let press = egui::Event::PointerButton {
+                pos: egui::Pos2::ZERO,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let input = egui::RawInput {
+                events: vec![egui::Event::PointerMoved(egui::Pos2::ZERO), press],
+                ..Default::default()
+            };
+            ctx.run_ui(input, |_| {}).textures_delta.clear();
+        }
+        type Hold = fn(&mut App, &egui::Context);
+        let holds: [(&str, Hold, Hold); 4] = [
+            (
+                "a drag",
+                |_, ctx| egui::DragAndDrop::set_payload(ctx, 1_u32),
+                |_, ctx| egui::DragAndDrop::clear_payload(ctx),
+            ),
+            (
+                "a menu",
+                |_, ctx| egui::Popup::open_id(ctx, egui::Id::new("menu")),
+                |_, ctx| egui::Popup::close_all(ctx),
+            ),
+            (
+                "a dialog",
+                |app, _| app.dialog = Some(Dialog::Shortcuts),
+                |app, _| app.dialog = None,
+            ),
+            (
+                "a press",
+                |_, ctx| press(ctx, true),
+                |_, ctx| {
+                    // The frame of the release is when the click counts.
+                    press(ctx, false);
+                    ctx.run_ui(egui::RawInput::default(), |_| {})
+                        .textures_delta
+                        .clear();
+                },
+            ),
+        ];
+        for (name, hold, release) in holds {
+            let (mut app, ctx, start) = app_showing_mix(&["sonic:track:old"]);
+            app.poll_open_playlist(&ctx, start + PLAYLIST_CHECK);
+            answer_mix_check(&mut app, mix("tuesday", 1));
+            answer_mix_read(&mut app, mix("tuesday", 1), &["sonic:track:new"]);
+            hold(&mut app, &ctx);
+            app.poll_open_playlist(&ctx, start + PLAYLIST_CHECK);
+            assert_eq!(
+                shown_playlist_rows(&app, "mix"),
+                ["sonic:track:old"],
+                "{name}"
+            );
+            release(&mut app, &ctx);
+            app.poll_open_playlist(&ctx, start + PLAYLIST_CHECK);
+            assert_eq!(
+                shown_playlist_rows(&app, "mix"),
+                ["sonic:track:new"],
+                "after {name}"
+            );
+            app.backend.shutdown();
+        }
+    }
+
+    /// Nothing is asked while nobody can see the playlist or the server
+    /// cannot be reached, nor while its rows are being read or edited; the
+    /// check that came due meanwhile is asked for when that is over.
+    #[test]
+    fn a_playlist_nobody_sees_is_not_checked() {
+        fn page(app: &mut App) -> &mut PlaylistPage {
+            app.playlist_pages.get_mut("mix").unwrap()
+        }
+        type Change = fn(&mut App);
+        let cases: [(&str, Change, Change); 9] = [
+            (
+                "minimised or hidden",
+                |app| app.budget = crate::power::Budget::Background,
+                |app| app.budget = crate::power::Budget::Saver,
+            ),
+            (
+                "in the mini player",
+                |app| app.settings.winamp_window = true,
+                |app| app.settings.winamp_window = false,
+            ),
+            (
+                "behind full-screen lyrics",
+                |app| app.lyrics_fullscreen = Some(false),
+                |app| app.lyrics_fullscreen = None,
+            ),
+            (
+                "on another page",
+                |app| app.open(Page::Settings),
+                |app| app.open(Page::Playlist("mix".into())),
+            ),
+            (
+                "signed out",
+                |app| app.auth = AuthStatus::Connecting,
+                |app| {
+                    app.auth = AuthStatus::Connected {
+                        username: "me".into(),
+                    };
+                },
+            ),
+            (
+                "without a network",
+                |app| {
+                    app.follows_reachability = true;
+                    app.network_online = false;
+                },
+                |app| app.network_online = true,
+            ),
+            (
+                "while a page loads",
+                |app| page(app).items.loading = true,
+                |app| page(app).items.loading = false,
+            ),
+            (
+                "after a failed read",
+                |app| page(app).items.error = Some("no".into()),
+                |app| page(app).items.error = None,
+            ),
+            (
+                "with an edit on its way",
+                |app| page(app).pending_writes = 1,
+                |app| page(app).pending_writes = 0,
+            ),
+        ];
+        for (name, begin, end) in cases {
+            let (mut app, ctx, start) = app_showing_mix(&["sonic:track:a"]);
+            begin(&mut app);
+            app.poll_open_playlist(&ctx, start + PLAYLIST_CHECK);
+            assert!(playlist_reads(&app).is_empty(), "{name}");
+            end(&mut app);
+            app.poll_open_playlist(&ctx, start + PLAYLIST_CHECK);
+            assert_eq!(playlist_reads(&app), ["check"], "no longer {name}");
+            app.backend.shutdown();
+        }
+    }
+
+    /// A page whose cover changed keeps the old one's tint until the new
+    /// one's is known, rather than passing through the playing song's.
+    #[test]
+    fn a_changed_playlist_keeps_its_tint_until_the_new_covers_is_known() {
+        let (mut app, ctx, start) = app_showing_mix(&["sonic:track:old"]);
+        let tint = |app: &mut App, snapshot: &str, color| {
+            let images = mix(snapshot, 1).images;
+            let url = pick_image(&images, 64).unwrap().to_string();
+            app.accents.insert(url, color);
+        };
+        tint(&mut app, "monday", Color32::RED);
+        assert_eq!(crate::ui::page_tint(&mut app), Some(Color32::RED));
+        app.poll_open_playlist(&ctx, start + PLAYLIST_CHECK);
+        answer_mix_check(&mut app, mix("tuesday", 1));
+        answer_mix_read(&mut app, mix("tuesday", 1), &["sonic:track:new"]);
+        app.poll_open_playlist(&ctx, start + PLAYLIST_CHECK);
+        assert_eq!(held_mix(&app).images, mix("tuesday", 1).images);
+        assert_eq!(crate::ui::page_tint(&mut app), Some(Color32::RED));
+        tint(&mut app, "tuesday", Color32::BLUE);
+        assert_eq!(crate::ui::page_tint(&mut app), Some(Color32::BLUE));
+        app.backend.shutdown();
+    }
+
+    /// A cover uploaded in the playlist's editor outlives the playlist's
+    /// refresh: a read from before the upload cannot bring the old cover
+    /// back, and a later one that names the cover anew goes on showing the
+    /// upload until the server's own copy is there.
+    #[test]
+    fn an_uploaded_cover_survives_a_playlist_refresh() {
+        let songs = ["sonic:track:a", "sonic:track:b"];
+        let (mut app, ctx, start) = app_showing_mix(&songs);
+        app.navidrome = true;
+        let due = start + PLAYLIST_CHECK;
+        app.poll_open_playlist(&ctx, due);
+        let asked = app.playlist_pages["mix"].generation;
+
+        let preview = ctx.load_texture(
+            "upload",
+            egui::ColorImage::filled([8, 8], egui::Color32::RED),
+            egui::TextureOptions::LINEAR,
+        );
+        app.open_playlist_editor(Box::new(PlaylistEditor::new(&mix("monday", 2))));
+        let generation = app.load_generation;
+        let editor = app.playlist_editor(generation).unwrap();
+        editor.change = CoverChange::Upload(crate::images::CoverUpload {
+            preview: preview.clone(),
+            bytes: std::sync::Arc::from([]),
+        });
+        editor.saving = true;
+        app.handle_api(ApiResponse::PlaylistUpdated {
+            generation,
+            result: Ok(Some(mix("uploaded", 2))),
+        });
+        let shown = |app: &App| {
+            let cover = pick_image(&held_mix(app).images, 300).unwrap();
+            app.backend.art().upload_preview(cover).map(|it| it.id())
+        };
+        assert_eq!(held_mix(&app).images, mix("uploaded", 2).images);
+        assert_eq!(shown(&app), Some(preview.id()));
+
+        // Both answers to the check from before the upload.
+        app.handle_api(listed_with(mix("elsewhere", 1), asked));
+        app.handle_api(ApiResponse::WholePlaylist {
+            id: "mix".into(),
+            generation: asked,
+            result: Ok((mix("elsewhere", 0), Vec::new())),
+        });
+        app.poll_open_playlist(&ctx, due);
+        assert_eq!(held_mix(&app).images, mix("uploaded", 2).images);
+        assert_eq!(shown(&app), Some(preview.id()));
+
+        // The upload under the id the server gives it once it took it in,
+        // and then with other songs under it.
+        app.backend.asked_api();
+        app.poll_open_playlist(&ctx, due + PLAYLIST_CHECK);
+        let taken_in = Playlist {
+            images: mix("taken in", 2).images,
+            ..mix("uploaded", 2)
+        };
+        answer_mix_check(&mut app, taken_in.clone());
+        assert_eq!(playlist_reads(&app), ["check"]);
+        assert_eq!(held_mix(&app).images, taken_in.images);
+        assert_eq!(shown(&app), Some(preview.id()), "until the server's copy");
+
+        app.poll_open_playlist(&ctx, due + PLAYLIST_CHECK * 2);
+        answer_mix_check(&mut app, mix("later", 1));
+        answer_mix_read(&mut app, mix("later", 1), &["sonic:track:c"]);
+        app.poll_open_playlist(&ctx, due + PLAYLIST_CHECK * 2);
+        assert_eq!(playlist_reads(&app), ["check", "whole"]);
+        assert_eq!(held_mix(&app).images, mix("later", 1).images);
+        assert_eq!(shown(&app), Some(preview.id()), "until the server's copy");
         app.backend.shutdown();
     }
 
