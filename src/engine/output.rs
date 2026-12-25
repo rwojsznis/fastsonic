@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use cpal::traits::DeviceTrait;
 use rodio::Source;
 
-use crate::sink::{DefaultWatch, DeviceStream, ErrorHook, open_stream, pick_device};
+use crate::sink::{DefaultWatch, DeviceStream, ErrorHook, OpenError, open_stream, pick_device};
 
 /// The chain is stereo, from the decoder to the device.
 pub(crate) const CHANNELS: usize = 2;
@@ -50,11 +50,22 @@ const VOLUME_RAMP: Duration = Duration::from_millis(30);
 /// stuck: a few times the longest device buffer, and longer than any chunk.
 const STALL: Duration = Duration::from_secs(2);
 
+/// How long a device that went away may take to open again before playback
+/// stops. The first try often fails, because the system is still moving its
+/// sound over, and one a moment later works.
+const REOPEN_GRACE: Duration = Duration::from_secs(2);
+
+/// How often it is tried meanwhile.
+const REOPEN_EVERY: Duration = Duration::from_millis(100);
+
 /// What a look at the device found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Maintained {
     /// It plays on, or has nothing to play.
     Unchanged,
+    /// It went away and has not opened again yet. Nothing plays meanwhile,
+    /// and [`Output::heard`] stays where the speaker had got to.
+    Away,
     /// It was opened again, and what was queued went with the old one.
     /// This is where the speaker had got to, `None` with nothing heard
     /// since the last [`Output::restart`].
@@ -109,6 +120,38 @@ struct Stream {
 }
 
 impl Stream {
+    fn new(
+        mut stream: DeviceStream,
+        device_name: Option<String>,
+        failed: Arc<AtomicBool>,
+        volume: f32,
+        playing: bool,
+    ) -> Self {
+        let rate = stream.sample_rate;
+        let sink = rodio::Sink::connect_new(&stream.mixer);
+        let transport = if playing {
+            Envelope::rising(rate)
+        } else {
+            sink.pause();
+            stream.pause(&failed);
+            Envelope::closed(rate)
+        };
+        Self {
+            sink,
+            stream,
+            device_name,
+            failed,
+            rate,
+            clock: QueueClock::default(),
+            fed: false,
+            last_append: None,
+            transport,
+            volume: VolumeRamp::at(rate, volume),
+            pause_pending: false,
+            underruns: Underruns::default(),
+        }
+    }
+
     fn failed(&self) -> bool {
         self.failed.load(Ordering::Relaxed)
     }
@@ -130,12 +173,31 @@ impl Stream {
     }
 }
 
+/// What is kept of a device that went away, until it opens again.
+struct Lost {
+    /// Where the speaker had got to, `None` with nothing heard since the
+    /// last [`Output::restart`].
+    heard: Option<Heard>,
+    /// The rate it ran at.
+    rate: u32,
+    /// When it first would not open again, and when it last would not.
+    /// Forgotten by Pause, so that Play gives it the whole wait.
+    refused: Option<(Instant, Instant)>,
+}
+
+/// Opens a stream on the device named, or on the system's default, with a
+/// buffer this long, at this gain, and playing or at rest.
+type Opener = Box<dyn FnMut(Option<&str>, u32, f32, bool) -> Result<Stream, OpenError>>;
+
 pub(crate) struct Output {
     /// The device name from Settings; `None` means the system default.
     device: Option<String>,
     buffer_ms: u32,
     on_error: ErrorHook,
+    opener: Opener,
     open: Option<Stream>,
+    /// Set only while `open` is not.
+    lost: Option<Lost>,
     watch: Option<DefaultWatch>,
     /// The interface's volume, 0..=`u16::MAX`.
     volume: u16,
@@ -161,7 +223,9 @@ impl Output {
             device,
             buffer_ms,
             on_error,
+            opener: Box::new(open_device),
             open: None,
+            lost: None,
             watch: None,
             volume,
             playing: false,
@@ -171,9 +235,24 @@ impl Output {
     }
 
     /// The rate everything appended has to be at, opening the device if it
-    /// is not open yet.
+    /// is not open yet, or again if it died or the default moved since.
+    ///
+    /// For a device that went away and is not back this is the rate it had,
+    /// so that a track can be opened meanwhile. It may come back at another,
+    /// which [`Output::maintain`] tells the engine.
     pub(crate) fn rate(&mut self) -> Result<u32, String> {
-        Ok(self.ensure_open()?.rate)
+        self.rate_at(Instant::now())
+    }
+
+    fn rate_at(&mut self, now: Instant) -> Result<u32, String> {
+        if self.must_reopen() {
+            self.lose();
+        }
+        self.recover(now)?;
+        match &self.lost {
+            Some(lost) => Ok(lost.rate),
+            None => Ok(self.ensure_open()?.rate),
+        }
     }
 
     /// The same, for a caller that must not open a device to ask — the
@@ -191,28 +270,69 @@ impl Output {
     /// default chosen) and Settings names none, or when its clock stood
     /// still for [`STALL`] while playing: a stream can stop asking for
     /// sound without reporting an error, and then nothing would ever make
-    /// room in the queue. Only a device that will not open is an error.
+    /// room in the queue. Only a device that stays away for
+    /// [`REOPEN_GRACE`] is an error.
     pub(crate) fn maintain(&mut self) -> Result<Maintained, String> {
         self.maintain_at(Instant::now())
     }
 
     fn maintain_at(&mut self, now: Instant) -> Result<Maintained, String> {
-        let Some(stream) = &mut self.open else {
-            self.stall = None;
+        if let Some(stream) = &mut self.open {
+            stream.log_underruns(now);
+            if !self.must_reopen() {
+                if !self.stalled(now) {
+                    return Ok(Maintained::Unchanged);
+                }
+                log::warn!("the audio output stopped playing for {STALL:?}; opening it again");
+            }
+            self.lose();
+        }
+        self.recover(now)
+    }
+
+    /// Whether the device went away and has not opened again yet.
+    pub(crate) fn away(&self) -> bool {
+        self.lost.is_some()
+    }
+
+    /// Lets go of a stream that has to be opened again, keeping its place.
+    fn lose(&mut self) {
+        let heard = self.heard();
+        self.stall = None;
+        if let Some(stream) = self.open.take() {
+            self.lost = Some(Lost {
+                heard,
+                rate: stream.rate,
+                refused: None,
+            });
+        }
+    }
+
+    /// Opens a lost device again, when it is time for a try. Only the first
+    /// refusal is logged, and only the one that ends the wait is an error.
+    fn recover(&mut self, now: Instant) -> Result<Maintained, String> {
+        let Some(mut lost) = self.lost.take() else {
             return Ok(Maintained::Unchanged);
         };
-        stream.log_underruns(now);
-        if !self.must_reopen() {
-            if !self.stalled(now) {
-                return Ok(Maintained::Unchanged);
+        let due = lost
+            .refused
+            .is_none_or(|(_, last)| now.duration_since(last) >= REOPEN_EVERY);
+        if due {
+            let error = match self.open_now() {
+                Ok(()) => return Ok(Maintained::Reopened(lost.heard)),
+                Err(error) => error,
+            };
+            let first = lost.refused.map_or(now, |(first, _)| first);
+            if now.duration_since(first) >= REOPEN_GRACE {
+                return Err(self.gone(&error));
             }
-            log::warn!("the audio output stopped playing for {STALL:?}; opening it again");
+            if lost.refused.is_none() {
+                log::warn!("{error}; trying again for {REOPEN_GRACE:?}");
+            }
+            lost.refused = Some((first, now));
         }
-        let heard = self.heard();
-        self.open = None;
-        self.stall = None;
-        self.ensure_open()?;
-        Ok(Maintained::Reopened(heard))
+        self.lost = Some(lost);
+        Ok(Maintained::Away)
     }
 
     /// Whether the open stream is meant to be playing and its clock has
@@ -235,25 +355,28 @@ impl Output {
         }
     }
 
-    /// Opens the device if it is not open, or if it died or the default
-    /// moved since.
+    /// Opens the device if it is not open.
     fn ensure_open(&mut self) -> Result<&mut Stream, String> {
-        if self.must_reopen() {
-            self.open = None;
-        }
         if self.open.is_none() {
-            let volume = attenuation(self.volume);
-            match open_device(self.device.as_deref(), self.buffer_ms, volume, self.playing) {
-                Ok(stream) => self.open = Some(stream),
-                Err(error) => {
-                    let message = error.to_string();
-                    log::error!("{message}");
-                    (self.on_error)(message.clone());
-                    return Err(message);
-                }
-            }
+            self.open_now().map_err(|error| self.gone(&error))?;
+            self.lost = None;
         }
         Ok(self.open.as_mut().expect("just opened"))
+    }
+
+    fn open_now(&mut self) -> Result<(), OpenError> {
+        let volume = attenuation(self.volume);
+        let stream = (self.opener)(self.device.as_deref(), self.buffer_ms, volume, self.playing)?;
+        self.open = Some(stream);
+        Ok(())
+    }
+
+    /// Reports a device that will not open, and returns the message.
+    fn gone(&self, error: &OpenError) -> String {
+        let message = error.to_string();
+        log::error!("{message}");
+        (self.on_error)(message.clone());
+        message
     }
 
     /// Whether the open stream has to be opened again: it died, or the
@@ -394,7 +517,9 @@ impl Output {
     /// `None` before anything has been appended since the last
     /// [`Output::restart`].
     pub(crate) fn heard(&mut self) -> Option<Heard> {
-        let stream = self.open.as_mut()?;
+        let Some(stream) = &mut self.open else {
+            return self.lost.as_ref()?.heard;
+        };
         settle_pause(stream);
         stream.clock.heard(stream.sink.len(), stream.sink.get_pos())
     }
@@ -420,6 +545,9 @@ impl Output {
 
     pub(crate) fn pause(&mut self) {
         self.playing = false;
+        if let Some(lost) = &mut self.lost {
+            lost.refused = None;
+        }
         if let Some(stream) = &mut self.open {
             stream.transport.fade_out();
             stream.pause_pending = true;
@@ -443,6 +571,14 @@ impl Output {
     /// the device, and a fresh sink on the same stream costs a channel.
     pub(crate) fn restart(&mut self, playing: bool) {
         self.playing = playing;
+        // One that is away comes back to where the jump goes, not to the
+        // place it was lost at.
+        if let Some(lost) = &mut self.lost {
+            lost.heard = None;
+            if !playing {
+                lost.refused = None;
+            }
+        }
         let Some(stream) = &mut self.open else {
             return;
         };
@@ -944,52 +1080,103 @@ fn open_device(
     buffer_ms: u32,
     volume: f32,
     playing: bool,
-) -> Result<Stream, crate::sink::OpenError> {
+) -> Result<Stream, OpenError> {
     let device = pick_device(preferred)?;
     let device_name = device.name().ok();
-    log::info!(
-        "audio output: {}",
-        device_name.as_deref().unwrap_or("[unknown device]")
-    );
-
     let failed = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&failed);
     let on_error = move |error: cpal::StreamError| {
         log::error!("audio stream error: {error}");
         flag.store(true, Ordering::Relaxed);
     };
-    let mut stream = open_stream(
+    let stream = open_stream(
         &device,
         on_error,
         buffer_ms,
         CHANNELS as u16,
         PREFERRED_RATE,
     )?;
-    let rate = stream.sample_rate;
-    log::info!("the audio output runs at {rate} Hz");
-    let sink = rodio::Sink::connect_new(&stream.mixer);
-    let volume = VolumeRamp::at(rate, volume);
-    let transport = if playing {
-        Envelope::rising(rate)
-    } else {
-        sink.pause();
-        stream.pause(&failed);
-        Envelope::closed(rate)
-    };
-    Ok(Stream {
-        sink,
-        stream,
-        device_name,
-        failed,
-        rate,
-        clock: QueueClock::default(),
-        fed: false,
-        last_append: None,
-        transport,
-        volume,
-        pause_pending: false,
-        underruns: Underruns::default(),
-    })
+    // Said once it has opened, because one that is away is tried many times.
+    if let Some(name) = preferred.map(str::trim).filter(|name| !name.is_empty())
+        && device_name.as_deref() != Some(name)
+    {
+        log::warn!("audio device {name:?} is not available; using the default");
+    }
+    log::info!(
+        "audio output: {}",
+        device_name.as_deref().unwrap_or("[unknown device]")
+    );
+    log::info!("the audio output runs at {} Hz", stream.sample_rate);
+    Ok(Stream::new(stream, device_name, failed, volume, playing))
+}
+
+/// A device made of nothing, for tests to plug in, pull out and listen to.
+#[cfg(test)]
+pub(crate) mod fake {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[derive(Clone, Default)]
+    pub(crate) struct Device(Rc<RefCell<State>>);
+
+    #[derive(Default)]
+    struct State {
+        /// The rate it opens at; `None` while it is unplugged.
+        rate: Option<u32>,
+        tries: usize,
+        /// The sound of the stream last opened on it, and that stream's way
+        /// of saying that it died.
+        open: Option<(rodio::mixer::MixerSource, Arc<AtomicBool>)>,
+    }
+
+    impl Device {
+        /// Has `output` play through this device, which runs at `rate`.
+        pub(crate) fn under(output: &mut Output, rate: u32) -> Self {
+            let device = Self::default();
+            device.plug_in(rate);
+            let state = Rc::clone(&device.0);
+            output.opener = Box::new(move |_, _, volume, playing| {
+                let mut state = state.borrow_mut();
+                state.tries += 1;
+                let rate = state.rate.ok_or(OpenError::NoDevice)?;
+                let (stream, sound) = DeviceStream::deviceless(CHANNELS as u16, rate);
+                let failed = Arc::new(AtomicBool::new(false));
+                state.open = Some((sound, Arc::clone(&failed)));
+                Ok(Stream::new(stream, None, failed, volume, playing))
+            });
+            // Nothing for the system's default output to be compared with.
+            output.device = Some("fake".into());
+            device
+        }
+
+        pub(crate) fn plug_in(&self, rate: u32) {
+            self.0.borrow_mut().rate = Some(rate);
+        }
+
+        /// Its stream dies, and no other opens until it is plugged in.
+        pub(crate) fn unplug(&self) {
+            let mut state = self.0.borrow_mut();
+            state.rate = None;
+            if let Some((_, failed)) = &state.open {
+                failed.store(true, Ordering::Relaxed);
+            }
+        }
+
+        /// Plays the next `length` of what it was given.
+        pub(crate) fn play(&self, length: Duration) {
+            let mut state = self.0.borrow_mut();
+            let rate = state.rate.expect("a device plugged in");
+            let samples = (length.as_secs_f64() * f64::from(rate)) as usize * CHANNELS;
+            let (sound, _) = state.open.as_mut().expect("a stream open on it");
+            sound.take(samples).for_each(drop);
+        }
+
+        /// How many times it was asked to open.
+        pub(crate) fn tries(&self) -> usize {
+            self.0.borrow().tries
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1417,6 +1604,143 @@ mod tests {
             stall.observe((0, ms(0)), woke + STALL),
             "stuck after waking"
         );
+    }
+
+    /// An output playing half a second of track 7, from its first second
+    /// on, through a device of the test's own, with 200 ms of it heard; and
+    /// what it told the interface.
+    fn playing() -> (Output, fake::Device, Arc<std::sync::Mutex<Vec<String>>>) {
+        let told: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let errors = Arc::clone(&told);
+        let mut output = Output::new(
+            None,
+            crate::sink::DEFAULT_BUFFER_MS,
+            u16::MAX,
+            Arc::new(move |message| errors.lock().unwrap().push(message)),
+            Arc::new(|| {}),
+        );
+        let device = fake::Device::under(&mut output, 44_100);
+        output.play();
+        assert_eq!(output.rate(), Ok(44_100));
+        for chunk in 0..5 {
+            output
+                .append(&[0.0; 4_410 * CHANNELS], 7, ms(1_000 + 100 * chunk))
+                .unwrap();
+        }
+        device.play(ms(200));
+        (output, device, told)
+    }
+
+    /// Upstream #1547: a device that will not open again at once keeps the
+    /// music. It is tried ten times a second, nothing is reported, and once
+    /// it is back it says where the speaker had got to.
+    #[test]
+    fn a_device_that_comes_back_in_time_keeps_its_place() {
+        let (mut output, device, told) = playing();
+        let start = Instant::now();
+        assert_eq!(output.maintain_at(start), Ok(Maintained::Unchanged));
+        let place = output.heard().expect("something was heard");
+        assert_eq!(place.token, 7);
+        // rodio plays a little silence before the first chunk, and says how
+        // far it is only every few milliseconds.
+        assert!(
+            (ms(1_150)..=ms(1_200)).contains(&place.position),
+            "{place:?}"
+        );
+
+        device.unplug();
+        let opened = device.tries();
+        for look in 0..190 {
+            let now = start + ms(10 * look);
+            assert_eq!(output.maintain_at(now), Ok(Maintained::Away), "{look}");
+        }
+        assert_eq!(device.tries() - opened, 19, "tried every 100 ms");
+        assert!(output.away());
+        assert_eq!(output.heard(), Some(place), "it stays where it was");
+        assert_eq!(output.current_rate(), None);
+
+        device.plug_in(48_000);
+        assert_eq!(
+            output.maintain_at(start + ms(1_900)),
+            Ok(Maintained::Reopened(Some(place)))
+        );
+        assert!(!output.away());
+        assert_eq!(output.current_rate(), Some(48_000));
+        assert_eq!(output.heard(), None, "the new stream starts empty");
+        assert_eq!(*told.lock().unwrap(), Vec::<String>::new());
+    }
+
+    /// One that stays away is an error after two seconds, reported once,
+    /// and the next one to go away has two seconds of its own.
+    #[test]
+    fn a_device_that_stays_away_is_one_error() {
+        let (mut output, device, told) = playing();
+        let mut start = Instant::now();
+        for errors in 1..=2 {
+            device.unplug();
+            assert_eq!(output.maintain_at(start), Ok(Maintained::Away));
+            let last = start + REOPEN_GRACE - ms(1);
+            assert_eq!(output.maintain_at(last), Ok(Maintained::Away));
+            let message = OpenError::NoDevice.to_string();
+            let over = start + REOPEN_GRACE + REOPEN_EVERY;
+            assert_eq!(output.maintain_at(over), Err(message.clone()));
+            assert_eq!(*told.lock().unwrap(), vec![message; errors]);
+            assert_eq!(output.maintain_at(over), Ok(Maintained::Unchanged));
+
+            device.plug_in(44_100);
+            start += Duration::from_secs(60);
+            assert_eq!(output.rate_at(start), Ok(44_100));
+        }
+    }
+
+    /// Pause ends the wait and keeps the place, however long it lasts, and
+    /// Play gives the device two whole seconds again.
+    #[test]
+    fn play_after_a_pause_waits_for_the_device_anew() {
+        let (mut output, device, _) = playing();
+        let place = output.heard();
+        device.unplug();
+        let start = Instant::now();
+        assert_eq!(output.maintain_at(start), Ok(Maintained::Away));
+        output.pause();
+        output.play();
+        let later = start + Duration::from_secs(60);
+        assert_eq!(output.maintain_at(later), Ok(Maintained::Away));
+        assert_eq!(
+            output.maintain_at(later + REOPEN_GRACE - ms(1)),
+            Ok(Maintained::Away)
+        );
+        assert_eq!(output.heard(), place);
+        device.plug_in(44_100);
+        assert_eq!(
+            output.maintain_at(later + REOPEN_GRACE + REOPEN_EVERY),
+            Ok(Maintained::Reopened(place))
+        );
+    }
+
+    /// Next and a seek during the wait open their track at the rate the
+    /// device had, without an error, and it does not come back to the place
+    /// they left.
+    #[test]
+    fn a_jump_while_the_device_is_away_forgets_the_place() {
+        let (mut output, device, told) = playing();
+        device.unplug();
+        let start = Instant::now();
+        assert_eq!(output.rate_at(start), Ok(44_100), "its first refusal");
+        assert_eq!(output.rate_at(start + ms(500)), Ok(44_100));
+        output.restart(true);
+        assert_eq!(output.heard(), None);
+        device.plug_in(48_000);
+        assert_eq!(
+            output.maintain_at(start + ms(1_000)),
+            Ok(Maintained::Reopened(None))
+        );
+        assert_eq!(*told.lock().unwrap(), Vec::<String>::new());
+
+        // With no device to begin with there is nothing to wait for.
+        let mut silent = Output::new(None, 100, 0, Arc::new(|_| {}), Arc::new(|| {}));
+        fake::Device::under(&mut silent, 44_100).unplug();
+        assert_eq!(silent.rate(), Err(OpenError::NoDevice.to_string()));
     }
 
     /// A playing output whose device stopped asking for sound, with no

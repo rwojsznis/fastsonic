@@ -58,7 +58,7 @@ pub(crate) fn engine_buffer(
 /// stream stops those callbacks but keeps the device open, so Play starts
 /// again at once.
 pub(crate) struct DeviceStream {
-    stream: cpal::Stream,
+    stream: Box<dyn StreamTrait>,
     pub(crate) mixer: rodio::mixer::Mixer,
     pub(crate) sample_rate: u32,
     /// Whether the device is asking for sound.
@@ -91,7 +91,7 @@ impl DeviceStream {
         let stream = build_stream(device, config, format, source, Arc::clone(&gaps), on_error)?;
         stream.play().map_err(rodio::StreamError::PlayStreamError)?;
         Ok(Self {
-            stream,
+            stream: Box::new(stream),
             mixer,
             sample_rate: config.sample_rate.0,
             running: true,
@@ -103,6 +103,29 @@ impl DeviceStream {
     #[cfg(test)]
     pub(crate) fn running(&self) -> bool {
         self.running
+    }
+
+    /// A stream with no device behind it, and the sound it would play.
+    #[cfg(test)]
+    pub(crate) fn deviceless(channels: u16, sample_rate: u32) -> (Self, rodio::mixer::MixerSource) {
+        struct NoDevice;
+        impl StreamTrait for NoDevice {
+            fn play(&self) -> Result<(), cpal::PlayStreamError> {
+                Ok(())
+            }
+            fn pause(&self) -> Result<(), cpal::PauseStreamError> {
+                Ok(())
+            }
+        }
+        let (mixer, sound) = rodio::mixer::mixer(channels, sample_rate);
+        let stream = Self {
+            stream: Box::new(NoDevice),
+            mixer,
+            sample_rate,
+            running: true,
+            gaps: Arc::default(),
+        };
+        (stream, sound)
     }
 
     /// How many times the device played silence because the callback came
@@ -400,20 +423,13 @@ pub(crate) enum OpenError {
 pub(crate) fn pick_device(preferred: Option<&str>) -> Result<cpal::Device, OpenError> {
     let host = cpal::default_host();
     match preferred.map(str::trim).filter(|name| !name.is_empty()) {
-        Some(name) => {
-            let chosen = host
-                .output_devices()?
-                .find(|device| device.name().is_ok_and(|found| found == name));
-            match chosen {
-                Some(device) => Ok(device),
-                None => {
-                    log::warn!("audio device {name:?} is not available; using the default");
-                    host.default_output_device().ok_or(OpenError::NoDevice)
-                }
-            }
-        }
-        None => host.default_output_device().ok_or(OpenError::NoDevice),
+        Some(name) => host
+            .output_devices()?
+            .find(|device| device.name().is_ok_and(|found| found == name)),
+        None => None,
     }
+    .or_else(|| host.default_output_device())
+    .ok_or(OpenError::NoDevice)
 }
 
 #[cfg(test)]

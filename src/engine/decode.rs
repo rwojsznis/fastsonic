@@ -944,7 +944,12 @@ pub(crate) mod format_tests {
     /// an output at `out_rate`. The server calls it 1411 kbps and says it
     /// is `size` bytes long, or as long as it is.
     pub(crate) fn served(rate: u32, out_rate: u32, size: Option<u64>) -> Decoder {
-        let file = wav(rate as usize / 10, rate);
+        lasting(100, rate, out_rate, size)
+    }
+
+    /// The same, `ms` milliseconds long.
+    pub(crate) fn lasting(ms: u32, rate: u32, out_rate: u32, size: Option<u64>) -> Decoder {
+        let file = wav(rate as usize * ms as usize / 1_000, rate);
         let server = Server::new(file.clone(), Silence::Never);
         let stream = Stream {
             url: server.url.clone(),

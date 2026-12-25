@@ -393,17 +393,30 @@ impl Worker {
     /// Keeps the device playing under a playing track. Connecting
     /// headphones, a new default output, a device that went away or a
     /// stream that stopped asking for sound: the output moves to the one
-    /// to use now and the music carries on. Only a device that will not
-    /// open stops it.
+    /// to use now and the music carries on. Only a device that stays away
+    /// stops it.
     fn maintain(&mut self) {
         if self.state.playback != Playback::Playing {
             return;
         }
         match self.output.maintain() {
             Ok(Maintained::Unchanged) => {}
+            Ok(Maintained::Away) => self.stand_still(),
             Ok(Maintained::Reopened(heard)) => self.carry_on(heard),
             Err(message) => self.fail(message),
         }
+    }
+
+    /// The device went away under a playing track and is not back yet. The
+    /// position stays where the speaker got to, rather than running on in
+    /// the silence and jumping back.
+    fn stand_still(&mut self) {
+        if self.state.position_at.is_none() {
+            return;
+        }
+        self.state.position_ms = self.position();
+        self.state.position_at = None;
+        self.publish();
     }
 
     /// The device was opened again under a playing track, and the sound
@@ -424,16 +437,19 @@ impl Worker {
         let Some(current) = self.open.front() else {
             return;
         };
-        let at = match heard {
-            Some(heard) if heard.token == current.token => heard.position,
-            Some(_) => Duration::from_millis(u64::from(self.state.position_ms)),
-            // Nothing was heard since the last restart, so nothing was
-            // queued and the decoder is where the speaker is.
-            None => current.fed,
-        };
+        // With nothing heard since the last restart nothing was queued
+        // either, and the decoder is where the speaker is.
+        let at = heard.map(|heard| {
+            if heard.token == current.token {
+                heard.position
+            } else {
+                Duration::from_millis(u64::from(self.state.position_ms))
+            }
+        });
         // A reader at the end of its stream cannot always seek back out of
         // it; see `seek`.
         if current.drained {
+            let at = at.unwrap_or(current.fed);
             let at = at.as_millis().min(u128::from(u32::MAX)) as u32;
             self.start(true, at);
             return;
@@ -441,14 +457,15 @@ impl Worker {
         self.restart(true);
         let current = self.open.front_mut().expect("a track is open");
         current.decoder.set_out_rate(rate);
-        match current.decoder.seek(at) {
-            Ok(landed) => {
+        match at.map(|at| current.decoder.seek(at)) {
+            None => {}
+            Some(Ok(landed)) => {
                 current.fed = landed;
                 current.drained = false;
             }
             // Played on from where the decoder is, which skips what was
             // queued but beats stopping.
-            Err(error) => log::warn!("cannot go back to where the speaker was: {error}"),
+            Some(Err(error)) => log::warn!("cannot go back to where the speaker was: {error}"),
         }
         self.state.position_ms = current.fed.as_millis().min(u128::from(u32::MAX)) as u32;
         self.state.position_at = Some(Instant::now());
@@ -469,6 +486,9 @@ impl Worker {
         }
         if self.state.playback != Playback::Playing {
             return IDLE_TICK;
+        }
+        if self.output.away() {
+            return QUEUE_WAIT;
         }
         if self.chain.watched() || !self.output.wait_for_room(REFILL) {
             return BUSY_TICK;
@@ -551,6 +571,11 @@ impl Worker {
     /// and the loop may wait.
     fn pump(&mut self) -> bool {
         if self.state.playback != Playback::Playing || self.open.is_empty() {
+            return false;
+        }
+        // A device that is away has played nothing out: what is decoded
+        // now would be skipped, and a song at its end is not over.
+        if self.output.away() {
             return false;
         }
         if self.open.back().is_some_and(|open| open.drained) {
@@ -948,7 +973,7 @@ impl Worker {
 
     /// Corrects the position the interface is interpolating from.
     fn report(&mut self) {
-        if self.state.playback != Playback::Playing || self.open.is_empty() {
+        if self.state.playback != Playback::Playing || self.open.is_empty() || self.output.away() {
             return;
         }
         if self.reported.elapsed() < POSITION_REPORT {
@@ -1696,6 +1721,7 @@ fn step_back(queue: &mut Queue, repeat: RepeatMode, position: Duration) -> (Rewo
 
 #[cfg(test)]
 mod tests {
+    use super::super::output::fake;
     use super::*;
 
     fn entries(ids: &[&str]) -> Vec<Entry> {
@@ -1952,6 +1978,145 @@ mod tests {
             gain: 1.0,
             seam: None,
         }
+    }
+
+    /// A worker playing the first of two songs through a device of the
+    /// test's own, with 200 ms of it heard and all that fits queued. The
+    /// second is open for the join. Both are at 44.1 kHz, as the device is,
+    /// and the first lasts `ms` milliseconds.
+    fn playing(ms: u32) -> (Worker, fake::Device, tokio::runtime::Runtime) {
+        let (mut worker, runtime) = idle_worker();
+        let device = fake::Device::under(&mut worker.output, 44_100);
+        let song = |id: &str| Child {
+            id: id.into(),
+            ..Child::default()
+        };
+        let list = vec![Entry::known(song("a")), Entry::known(song("b"))];
+        worker.queue.load(None, list, 0);
+        let decoder = |ms| super::super::decode::format_tests::lasting(ms, 44_100, 44_100, None);
+        worker.prefetch = Some(Prefetch::Ready(Box::new(Ready {
+            id: "a".into(),
+            song: song("a"),
+            decoder: decoder(ms),
+            seam: Seam::Advance,
+        })));
+        worker.start(true, 0);
+        while worker.pump() {}
+        device.play(Duration::from_millis(200));
+        worker.prefetch = Some(Prefetch::Ready(Box::new(Ready {
+            id: "b".into(),
+            song: song("b"),
+            decoder: decoder(1_000),
+            seam: Seam::Advance,
+        })));
+        (worker, device, runtime)
+    }
+
+    /// What is playing, where, and whether the position moves.
+    fn playing_at(worker: &Worker) -> (Playback, &str, u32, bool) {
+        let state = &worker.state;
+        assert_eq!(state.error, None);
+        let track = state.track.as_ref().expect("a track");
+        (
+            state.playback,
+            &track.uri,
+            state.position_ms,
+            state.position_at.is_some(),
+        )
+    }
+
+    /// The device is back for the next Play, which is when it is tried
+    /// again without waiting for the next try to be due.
+    fn plug_back_in(worker: &mut Worker, device: &fake::Device, rate: u32) {
+        worker.handle(PlayerCommand::Toggle);
+        device.plug_in(rate);
+        worker.handle(PlayerCommand::Toggle);
+        worker.maintain();
+    }
+
+    /// A song whose device goes away stays where the speaker got to: still
+    /// playing, with nothing decoded past it, and Pause and Play leave it
+    /// there. The device coming back at another rate plays on from there.
+    #[test]
+    fn a_song_stands_still_while_its_device_is_away() {
+        let (mut worker, device, _runtime) = playing(2_000);
+        let fed = worker.open[0].fed;
+        device.unplug();
+        worker.maintain();
+        let place = worker.state.position_ms;
+        assert!((150..=200).contains(&place), "{place} ms");
+        let still = (Playback::Playing, "sonic:track:a", place, false);
+        assert_eq!(playing_at(&worker), still);
+
+        assert!(!worker.pump());
+        assert_eq!(worker.open[0].fed, fed, "nothing is decoded past it");
+        worker.reported -= POSITION_REPORT;
+        worker.report();
+        assert_eq!(playing_at(&worker), still);
+        assert_eq!(worker.wait(), QUEUE_WAIT);
+
+        worker.handle(PlayerCommand::Toggle);
+        let paused = (Playback::Paused, "sonic:track:a", place, false);
+        assert_eq!(playing_at(&worker), paused);
+        worker.handle(PlayerCommand::Toggle);
+        worker.maintain();
+        assert_eq!(playing_at(&worker), still);
+
+        plug_back_in(&mut worker, &device, 48_000);
+        let (playback, _, back, moves) = playing_at(&worker);
+        assert_eq!((playback, moves), (Playback::Playing, true));
+        // A seek lands on the packet the place is in.
+        assert!((place - 30..=place).contains(&back), "{back} ms");
+        assert_eq!(worker.open[0].fed.as_millis(), u128::from(back));
+        let format = worker.format().expect("a song is open");
+        assert_eq!(format.output_rate, Some(48_000));
+        assert!(worker.pump(), "it decodes on from there");
+    }
+
+    /// A song decoded to its end is over once that has been heard, which a
+    /// device that is away does not do.
+    #[test]
+    fn a_song_does_not_end_while_its_device_is_away() {
+        let (mut worker, device, _runtime) = playing(400);
+        worker.prefetch = None;
+        assert!(worker.open[0].drained);
+        device.unplug();
+        worker.maintain();
+        assert!(!worker.pump());
+        let (playback, track, place, moves) = playing_at(&worker);
+        assert_eq!((playback, track), (Playback::Playing, "sonic:track:a"));
+        assert!((150..=200).contains(&place) && !moves, "{place} ms");
+    }
+
+    /// Next and a seek while the device is away are answered at once, and
+    /// are what plays when it is back.
+    #[test]
+    fn a_jump_while_the_device_is_away_is_where_it_plays_on() {
+        let (mut worker, device, _runtime) = playing(2_000);
+        device.unplug();
+        worker.maintain();
+        worker.handle(PlayerCommand::Seek(1_500));
+        worker.maintain();
+        let (playback, track, landed, moves) = playing_at(&worker);
+        assert_eq!((playback, track), (Playback::Playing, "sonic:track:a"));
+        assert!((1_470..=1_500).contains(&landed) && !moves, "{landed} ms");
+        plug_back_in(&mut worker, &device, 44_100);
+        let here = (Playback::Playing, "sonic:track:a", landed, true);
+        assert_eq!(playing_at(&worker), here);
+
+        device.unplug();
+        worker.maintain();
+        worker.handle(PlayerCommand::Next);
+        worker.maintain();
+        let next = (Playback::Playing, "sonic:track:b", 0, false);
+        assert_eq!(playing_at(&worker), next);
+        let requests = worker.open[0].decoder.requests();
+        plug_back_in(&mut worker, &device, 44_100);
+        let next = (Playback::Playing, "sonic:track:b", 0, true);
+        assert_eq!(playing_at(&worker), next);
+        let asked = worker.open[0].decoder.requests();
+        assert_eq!(asked, requests, "it starts where it was opened");
+        assert!(worker.pump());
     }
 
     /// The song and the rate of the format the interface is shown.
