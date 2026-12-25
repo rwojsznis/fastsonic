@@ -325,9 +325,12 @@ fn contents(app: &mut App, ui: &mut egui::Ui, compact: bool) {
         );
         ui.add_space(SECTION_GAP);
     }
-    // Without a "Playing next" to aim at, the whole panel takes the drop.
+    // Without a "Playing next" to aim at, the whole panel takes the drop,
+    // but not of a row of the queue itself. One still held when the queue is
+    // empty is the song that just started.
     if (queue_is_empty(app) || !positions)
         && let Some(track) = queue_drop(ui, panel)
+        && !track.from_queue
     {
         append(app, &track);
     }
@@ -362,7 +365,10 @@ fn contents(app: &mut App, ui: &mut egui::Ui, compact: bool) {
         });
         ui.add_space(4.0);
         let gap = ui.spacing().item_spacing.y;
-        let dragging = positions && egui::DragAndDrop::has_payload_of_type::<DragTrack>(ui.ctx());
+        // A "Next up" row is in the queue already and cannot move here.
+        let dragging = positions
+            && egui::DragAndDrop::payload::<DragTrack>(ui.ctx())
+                .is_some_and(|held| !held.from_queue || held.queued.is_some());
         if dragging {
             widgets::scroll_during_drag(ui);
         }

@@ -8315,20 +8315,32 @@ mod tests {
         app.backend.shutdown();
     }
 
-    /// Picks up what is at `from` and lets go of it at `to`.
-    fn drag_and_drop(ctx: &egui::Context, app: &mut App, from: egui::Pos2, to: egui::Pos2) {
-        let press = |pos, pressed| egui::Event::PointerButton {
+    fn primary_button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
             pressed,
             modifiers: egui::Modifiers::NONE,
-        };
+        }
+    }
+
+    /// Presses what is at `from` and moves off far enough to pick it up.
+    fn pick_up(ctx: &egui::Context, app: &mut App, from: egui::Pos2) {
         let away = from + egui::vec2(20.0, 0.0);
         frame_events(ctx, app, vec![egui::Event::PointerMoved(from)]);
-        frame_events(ctx, app, vec![press(from, true)]);
+        frame_events(ctx, app, vec![primary_button(from, true)]);
         frame_events(ctx, app, vec![egui::Event::PointerMoved(away)]);
+    }
+
+    /// Lets go of what is held at `to`.
+    fn let_go(ctx: &egui::Context, app: &mut App, to: egui::Pos2) {
         frame_events(ctx, app, vec![egui::Event::PointerMoved(to)]);
-        frame_events(ctx, app, vec![press(to, false)]);
+        frame_events(ctx, app, vec![primary_button(to, false)]);
+    }
+
+    fn drag_and_drop(ctx: &egui::Context, app: &mut App, from: egui::Pos2, to: egui::Pos2) {
+        pick_up(ctx, app, from);
+        let_go(ctx, app, to);
     }
 
     /// The middle of the topmost control called `label` beside the sidebar.
@@ -8806,7 +8818,82 @@ mod tests {
             app.backend.asked(),
             [PlayerCommand::AddToQueue(track_uri("new"))]
         );
+
+        // A Next up row is queued already, so only the button takes it.
+        drag_and_drop(&ctx, &mut app, u1.center(), q2.left_top());
+        assert!(app.backend.asked().is_empty());
+        drag_and_drop(&ctx, &mut app, u1.center(), queue_button);
+        assert_eq!(
+            app.backend.asked(),
+            [PlayerCommand::AddToQueue(track_uri("u1"))]
+        );
         app.backend.shutdown();
+    }
+
+    /// Rule 10: where the whole panel takes a drop, a song from elsewhere is
+    /// queued, but never a row of the queue again: not one whose song started
+    /// while it was held and left the queue empty, nor one of the queue a
+    /// closed session left.
+    #[test]
+    fn a_queue_row_dropped_back_on_the_queue_is_not_queued_again() {
+        use crate::engine::{LocalTrack, PlayerCommand, QueueRow, QueueSnapshot};
+        for case in ["queued", "next up", "remembered"] {
+            let (ctx, mut app) = accessible_app("queue-row-again");
+            app.show_queue_panel = true;
+            let row = |id: &str| QueueRow {
+                uri: track_uri(id),
+                track: Some(LocalTrack {
+                    uri: track_uri(id),
+                    title: format!("Song {id}"),
+                    ..Default::default()
+                }),
+            };
+            let playing = |id: &str, queued: &[&str], upcoming: &[&str]| QueueSnapshot {
+                current: Some(row(id)),
+                queued: queued.iter().map(|id| row(id)).collect(),
+                upcoming: upcoming.iter().map(|id| row(id)).collect(),
+                context_uri: Some("sonic:album:x".into()),
+                context_at: Some(track_uri("trk0")),
+            };
+            match case {
+                "queued" => app.handle_queue(playing("trk0", &["last"], &[])),
+                "next up" => app.handle_queue(playing("trk0", &[], &["last"])),
+                _ => app.set_remembered_queue(vec![song(&track_uri("last"), "Song last")], 1),
+            }
+            accessible_frame(&ctx, &mut app, vec![]);
+            let tree = accessible_frame(&ctx, &mut app, vec![]);
+            let last = tree
+                .nodes
+                .iter()
+                .filter(|(_, node)| {
+                    node.label()
+                        .is_some_and(|text| text.starts_with("Play Song last"))
+                })
+                .find_map(|(_, node)| node.bounds())
+                .unwrap_or_else(|| panic!("{case}: no row"));
+            let last = egui::pos2(last.x0 as f32 + 80.0, (last.y0 + last.y1) as f32 / 2.0);
+            let lower = last + egui::vec2(0.0, 120.0);
+
+            pick_up(&ctx, &mut app, last);
+            let held = egui::DragAndDrop::payload::<DragTrack>(&ctx);
+            assert!(held.is_some_and(|held| held.from_queue), "{case}");
+            if case != "remembered" {
+                app.handle_queue(playing("last", &[], &[]));
+            }
+            app.backend.asked();
+            let_go(&ctx, &mut app, lower);
+            assert_eq!(app.backend.asked(), [], "{case}");
+
+            let stranger = song(&track_uri("new"), "Stranger");
+            egui::DragAndDrop::set_payload(&ctx, DragTrack::song(&stranger, None));
+            let_go(&ctx, &mut app, lower);
+            assert_eq!(
+                app.backend.asked(),
+                [PlayerCommand::AddToQueue(track_uri("new"))],
+                "{case}"
+            );
+            app.backend.shutdown();
+        }
     }
 
     /// Rule 11: right-clicking a song under Playing next offers to take it

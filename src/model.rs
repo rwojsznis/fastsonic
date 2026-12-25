@@ -783,6 +783,10 @@ pub struct DragTrack {
     /// Full row data, so a drop can show the songs in an open playlist at
     /// once.
     pub items: Vec<PlayableItem>,
+    /// Whether it is a row of the queue, from either section. Its song is
+    /// there already, so dropped back on the queue it may move, and must
+    /// never be queued again.
+    pub from_queue: bool,
     /// The "Playing next" row it was picked up from, for moves within it.
     pub queued: Option<usize>,
     /// The editable playlist the rows were dragged from, and the position
@@ -799,6 +803,7 @@ impl DragTrack {
             title: item.name().to_string(),
             image: item.image(64).map(str::to_string),
             items: vec![item.clone()],
+            from_queue: false,
             queued: None,
             source_playlist: from.map(|(playlist, row)| (playlist, vec![row])),
         }

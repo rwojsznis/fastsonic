@@ -1602,14 +1602,12 @@ fn track_row_contents(
             )),
             _ => None,
         };
-        // A lone "Playing next" row can move within that section too.
-        let queued = (items.len() == 1
-            && matches!(row.context, RowContext::Queue)
-            && row.index < app.queued_rows_len())
-        .then_some(row.index);
         let mut track = DragTrack::song(items.first().unwrap_or(row.item), None);
+        track.from_queue = matches!(row.context, RowContext::Queue);
+        // A lone "Playing next" row can move within that section too.
+        track.queued = (track.from_queue && items.len() == 1 && row.index < app.queued_rows_len())
+            .then_some(row.index);
         track.items = items;
-        track.queued = queued;
         track.source_playlist = source_playlist;
         egui::DragAndDrop::set_payload(ui.ctx(), track);
     }

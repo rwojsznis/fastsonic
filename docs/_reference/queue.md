@@ -90,6 +90,12 @@ for.
     you dropped it. The queue a closed session left behind is not the
     player's yet, so before anything plays a drop there just queues.
 
+    A row of the queue dropped back on it never queues its song a second
+    time. Where it cannot move, because it is in *Next up*, its song started
+    and left the queue while you held it, or nothing has played yet, the drop
+    does nothing. To hear the song again, use **Add to queue** or drop the row
+    on the player bar's Queue button.
+
 11. **A song you queued can be taken out on its own.** Right-click a row
     of *Playing next*, or open its **…** menu, and choose **Remove from
     queue**; in the Winamp playlist, select the songs and choose **REM →
