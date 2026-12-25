@@ -829,6 +829,17 @@ impl Backend {
     }
 }
 
+/// The worker holds a sender to its own queue, so the queue never closes by
+/// itself: a backend dropped without [`Backend::shutdown`] would keep its
+/// threads and files for as long as the process runs.
+impl Drop for Backend {
+    fn drop(&mut self) {
+        if self.thread.is_some() {
+            self.send(Command::Shutdown);
+        }
+    }
+}
+
 struct Worker {
     dirs: AppDirs,
     engine_config: EngineConfig,
@@ -2161,6 +2172,39 @@ mod tests {
         let started = std::time::Instant::now();
         assert!(!waker.wait(Duration::from_millis(30)));
         assert!(started.elapsed() >= Duration::from_millis(25));
+    }
+
+    /// An app dropped without shutting its backend down, as a test that
+    /// fails does, leaves no worker running.
+    #[test]
+    fn dropping_a_backend_ends_its_worker() {
+        let root =
+            std::env::temp_dir().join(format!("fastsonic-backend-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dirs = AppDirs {
+            config: root.join("config"),
+            state: root.join("state"),
+            cache: root.join("cache"),
+        };
+        let config = crate::app::engine_config(
+            &crate::settings::Settings::default(),
+            crate::vis::AudioTap::new(),
+            crate::eq::shared(),
+            None,
+        );
+        let mut backend = Backend::spawn(dirs, config, Waker::default());
+        let thread = backend.thread.take().unwrap();
+        // Dropped as the app drops it: with its thread still running.
+        let (finished, wait) = std::sync::mpsc::channel();
+        backend.thread = Some(std::thread::spawn(move || {
+            let _ = thread.join();
+            let _ = finished.send(());
+        }));
+        drop(backend);
+
+        wait.recv_timeout(Duration::from_secs(20))
+            .expect("the worker still runs after its backend was dropped");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn playing(uri: &str, position_ms: u32) -> LocalState {
