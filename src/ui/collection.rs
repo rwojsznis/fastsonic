@@ -1703,6 +1703,21 @@ fn playlist_preview(
     });
 }
 
+/// What a playlist's header calls it. Navidrome leaves `public` out rather
+/// than say that a playlist is not, so one with an owner is private then. A
+/// server that names neither does not say.
+fn playlist_kind(playlist: &Playlist, collaborative: bool) -> &'static str {
+    if collaborative {
+        "Collaborative Playlist"
+    } else if playlist.public == Some(true) {
+        "Public Playlist"
+    } else if playlist.public == Some(false) || playlist.owner.id.is_some() {
+        "Private Playlist"
+    } else {
+        "Playlist"
+    }
+}
+
 fn playlist_hero<'a>(
     app: &mut App,
     ui: &mut egui::Ui,
@@ -1718,13 +1733,7 @@ fn playlist_hero<'a>(
             images,
             album: None,
             liked: false,
-            kind: if collaborative {
-                "Collaborative Playlist"
-            } else if playlist.public == Some(true) {
-                "Public Playlist"
-            } else {
-                "Playlist"
-            },
+            kind: playlist_kind(playlist, collaborative),
             title: &playlist.name,
             description: playlist.description.clone(),
             byline,
@@ -2103,6 +2112,27 @@ fn palette_of(app: &App) -> Palette {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A playlist that is not public is called private, also when the server
+    /// says so by leaving `public` out, as Navidrome does.
+    #[test]
+    fn a_playlists_header_says_whether_others_see_it() {
+        for (sent, collaborative, kind) in [
+            (r#"{"owner":"me","public":true}"#, false, "Public Playlist"),
+            (
+                r#"{"owner":"me","public":false}"#,
+                false,
+                "Private Playlist",
+            ),
+            (r#"{"owner":"me"}"#, false, "Private Playlist"),
+            ("{}", false, "Playlist"),
+            (r#"{"owner":"me"}"#, true, "Collaborative Playlist"),
+        ] {
+            let sent: crate::api::subsonic::types::Playlist = serde_json::from_str(sent).unwrap();
+            let playlist = crate::api::subsonic::convert::playlist(&sent);
+            assert_eq!(playlist_kind(&playlist, collaborative), kind, "{sent:?}");
+        }
+    }
 
     #[test]
     fn hero_images_keep_the_previous_art_until_the_new_cover_is_ready() {
