@@ -69,6 +69,39 @@ pub fn format_date(iso: &str) -> String {
     }
 }
 
+/// How long a date is shown relatively, in seconds.
+const RELATIVE_DATE_LIMIT_SECONDS: i64 = 30 * 24 * 60 * 60;
+
+/// How long until [`format_relative_date`] words `iso` differently, or
+/// `None` while it shows a plain date.
+///
+/// An idle window sleeps until then instead of drawing every second for a
+/// label such as "3 days ago".
+pub fn relative_date_refresh_after(iso: &str, now: jiff::Timestamp) -> Option<std::time::Duration> {
+    let added = iso.parse::<jiff::Timestamp>().ok()?;
+    let elapsed = added.duration_until(now);
+    let seconds = elapsed.as_secs_f64().floor() as i64;
+    if !(0..RELATIVE_DATE_LIMIT_SECONDS).contains(&seconds) {
+        return None;
+    }
+    let unit = if seconds < 60 {
+        1
+    } else if seconds < 60 * 60 {
+        60
+    } else if seconds < 24 * 60 * 60 {
+        60 * 60
+    } else if seconds < 7 * 24 * 60 * 60 {
+        24 * 60 * 60
+    } else {
+        7 * 24 * 60 * 60
+    };
+    let next = ((seconds / unit + 1) * unit).min(RELATIVE_DATE_LIMIT_SECONDS);
+    let remaining = jiff::SignedDuration::from_secs(next) - elapsed;
+    let wait = std::time::Duration::try_from(remaining).unwrap_or(std::time::Duration::ZERO);
+    // A frame drawn a moment early must not ask for the next one at once.
+    Some(wait.max(std::time::Duration::from_millis(100)))
+}
+
 /// `5 minutes ago` for recent ISO-8601 timestamps, otherwise the usual date.
 ///
 /// Dates are shown relatively for their first 30 days, matching the playlist
@@ -79,7 +112,7 @@ pub fn format_relative_date(iso: &str, now: jiff::Timestamp) -> String {
         return format_date(iso);
     };
     let seconds = added.duration_until(now).as_secs_f64().floor() as i64;
-    if !(0..30 * 24 * 60 * 60).contains(&seconds) {
+    if !(0..RELATIVE_DATE_LIMIT_SECONDS).contains(&seconds) {
         return format_date(iso);
     }
 
@@ -968,6 +1001,45 @@ mod tests {
             format_relative_date("2026-08-01T12:00:00Z", now),
             "Aug 1, 2026"
         );
+    }
+
+    #[test]
+    fn a_relative_date_waits_for_its_next_words() {
+        use std::time::Duration;
+        const HOUR: u64 = 60 * 60;
+        const DAY: u64 = 24 * HOUR;
+        let now: jiff::Timestamp = "2026-08-31T12:00:00Z".parse().unwrap();
+        for (iso, expected) in [
+            // 30 seconds ago, then 31.
+            ("2026-08-31T11:59:30Z", 1),
+            // 9 minutes 45 seconds: "10 minutes ago" in 15 s.
+            ("2026-08-31T11:50:15Z", 15),
+            // 2 hours ago, then 3.
+            ("2026-08-31T10:00:00Z", HOUR),
+            // 2 days ago, then 3.
+            ("2026-08-29T12:00:00Z", DAY),
+            // 14 days: "3 weeks ago" in 7 more.
+            ("2026-08-17T12:00:00Z", 7 * DAY),
+            // 28 days: a plain date after 30, not after 5 weeks.
+            ("2026-08-03T12:00:00Z", 2 * DAY),
+        ] {
+            let wait = relative_date_refresh_after(iso, now).expect("a relative date");
+            assert_eq!(wait, Duration::from_secs(expected), "for {iso}");
+            let later = now + jiff::SignedDuration::try_from(wait).unwrap();
+            assert_ne!(
+                format_relative_date(iso, now),
+                format_relative_date(iso, later),
+                "{iso} reads differently after {wait:?}"
+            );
+        }
+        for iso in [
+            "2026-08-01T12:00:00Z",
+            "2026-09-01T12:00:00Z",
+            "2026-08-31",
+            "not-a-date",
+        ] {
+            assert_eq!(relative_date_refresh_after(iso, now), None, "for {iso}");
+        }
     }
 
     #[test]

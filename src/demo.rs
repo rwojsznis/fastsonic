@@ -6945,6 +6945,70 @@ mod tests {
         app.backend.shutdown();
     }
 
+    /// A row whose song was added days ago lets an idle window sleep until
+    /// the date reads differently, wherever the row draws it: beside the
+    /// artists in a thin row and an ordinary one, and in a column of its own.
+    #[test]
+    fn a_relative_date_lets_an_idle_window_sleep() {
+        use crate::model::RowContext;
+        use crate::ui::widgets::{TrackRow, track_row};
+        let (ctx, mut app) = unpopulated_app("relative-date-sleep");
+        app.backend.set_offline(true);
+        let added = (Timestamp::now() - SignedDuration::from_hours(3 * 24 + 1)).to_string();
+        let item = song("sonic:track:a", "A song");
+        let context = RowContext::Uris(std::sync::Arc::from([item.uri().to_owned()]));
+        for (width, thin) in [(520.0, true), (520.0, false), (900.0, false)] {
+            let mut delay = std::time::Duration::ZERO;
+            let mut shown = false;
+            for frame in 1..=3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 400.0),
+                    )),
+                    time: Some(f64::from(frame)),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    track_row(
+                        ui,
+                        &mut app,
+                        TrackRow {
+                            index: 0,
+                            number: Some(1),
+                            item: &item,
+                            context: &context,
+                            show_cover: false,
+                            show_album: false,
+                            added_at: Some(&added),
+                            added_by: None,
+                            show_added_by: false,
+                            compact: false,
+                            thin,
+                            shift: 0.0,
+                            picked: false,
+                            picked_songs: &[],
+                            picked_positions: &[],
+                            position: None,
+                        },
+                    );
+                });
+                output.textures_delta.clear();
+                delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+                shown = output.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, egui::Shape::Text(text)
+                        if text.galley.job.text == "3 days ago")
+                });
+            }
+            assert!(shown, "the date is drawn at {width}, thin: {thin}");
+            assert!(
+                delay > std::time::Duration::from_secs(60 * 60),
+                "at {width}, thin: {thin}, it asked for a frame in {delay:?}"
+            );
+        }
+        app.backend.shutdown();
+    }
+
     /// `--demo-show rtl` fills the playlist with right-to-left titles.
     #[cfg(feature = "demo")]
     #[test]
