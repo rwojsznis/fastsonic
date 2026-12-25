@@ -92,6 +92,20 @@ Compatibility Pack** from the Microsoft Store.
 Check [`fastsonic.log`](../_reference/settings-and-files.md#where-things-live)
 for the startup error.
 
+### The window stays black on Windows
+
+On a laptop with two graphics cards, an old AMD driver can leave everything
+below the title bar black. Update the AMD driver, or have Windows use the
+other card:
+
+1. Open **Settings → System → Display → Graphics** and add `fastsonic.exe`.
+   The installer puts it in `%LOCALAPPDATA%\Programs\Fastsonic`. For a
+   portable copy, pick the one in its folder.
+2. Choose **High performance**, then **Save** if Windows shows that button.
+3. Quit Fastsonic from the tray icon and start it again.
+
+The `OpenGL renderer:` line in `fastsonic.log` names the card in use.
+
 ### Windows shows an unknown publisher
 
 Windows builds are unsigned. To check a download, run this in PowerShell
