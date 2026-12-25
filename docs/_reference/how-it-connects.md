@@ -110,6 +110,11 @@ It keeps results in memory and stops polling when hidden.
   rereads the playlist only if its change time or song count differs, or if it
   is a smart playlist past its `validUntil`. Checks stop while the window is
   hidden.
+- To **show a playlist's new cover after you change its songs**, Fastsonic
+  takes it from the reread songs, or from `getPlaylists` if the playlist is not
+  on screen. Until the server names a new cover, it calls `getPlaylists` again
+  after 2, 8 and 30 seconds. If the cover keeps its ID, Fastsonic downloads one
+  size again to see whether the picture changed.
 
 ### Navidrome playlist covers
 

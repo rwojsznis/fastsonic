@@ -64,8 +64,9 @@ and sends the original file when you press **Save**. Choose a JPEG, PNG,
 WebP or GIF up to 10 MB. Your server may have a lower limit.
 
 **Use default** removes an uploaded cover on save. Navidrome then chooses the
-artwork, often a grid of album covers. **Undo** reverts the cover change and
-keeps your other edits. **Cancel** or Escape discards all unsaved edits.
+artwork, often a grid of album covers that follows the songs as you change
+them. **Undo** reverts the cover change and keeps your other edits. **Cancel**
+or Escape discards all unsaved edits.
 If the details save but the cover fails, **Retry** keeps the selected image.
 
 The [cover editor](../assets/images/playlist-cover.png) needs an active

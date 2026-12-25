@@ -559,8 +559,7 @@ impl SubsonicClient {
         Ok(convert::playlist(&playlist.playlist))
     }
 
-    /// `ApiRequest::PlaylistItems` and `PlaylistSample`, which are the same
-    /// call with a different slice.
+    /// `ApiRequest::PlaylistSample`: a slice of the rows alone.
     pub async fn playlist_items(
         &self,
         id: &str,
@@ -572,8 +571,8 @@ impl SubsonicClient {
         Ok(convert::slice(&items, offset, limit))
     }
 
-    /// `ApiRequest::WholePlaylist`: the details and every row, which is what
-    /// one call answers anyway.
+    /// `ApiRequest::PlaylistItems` and `WholePlaylist`: the details and every
+    /// row, which is what one call answers anyway.
     pub async fn whole_playlist(&self, id: &str) -> Result<(Playlist, Vec<PlaylistItem>)> {
         let playlist = self.get_playlist(id).await?;
         Ok((

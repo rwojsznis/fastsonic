@@ -158,6 +158,11 @@ pub enum ApiRequest {
         offset: u32,
         generation: u64,
     },
+    /// Whether the cover at `url`, whose id outlived a change of its
+    /// playlist's songs, has another picture now.
+    RecheckCover {
+        url: String,
+    },
     /// Whether a playlist holds the song at `uri`.
     PlaylistHolds {
         id: String,
@@ -308,6 +313,7 @@ impl ApiRequest {
                 | Self::MyPlaylists { .. }
                 | Self::PlaylistSample { .. }
                 | Self::PlaylistHolds { .. }
+                | Self::RecheckCover { .. }
                 | Self::ListedPlaylists { .. }
                 | Self::WholePlaylist { .. }
                 | Self::NowPlaying { .. }
@@ -369,6 +375,8 @@ pub enum ApiResponse {
         id: String,
         offset: u32,
         generation: u64,
+        /// The playlist's details, which the read of its first rows brings.
+        details: Option<Playlist>,
         result: ApiResult<Page<PlaylistItem>>,
     },
     PlaylistSample {
@@ -380,6 +388,10 @@ pub enum ApiResponse {
         id: String,
         uri: String,
         result: ApiResult<bool>,
+    },
+    CoverRechecked {
+        url: String,
+        changed: bool,
     },
     ListedPlaylists {
         generation: u64,
@@ -676,6 +688,11 @@ impl Waker {
 
     pub fn detach(&self) {
         *self.0.ctx.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    /// The window's context, while there is a window.
+    fn ctx(&self) -> Option<egui::Context> {
+        self.0.ctx.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     pub fn wake(&self) {
@@ -1492,16 +1509,17 @@ impl Worker {
     // ---- api ----------------------------------------------------------------
 
     fn dispatch(&mut self, request: ApiRequest) {
-        let replace = match &request {
+        let replaced = match &request {
             ApiRequest::UpdatePlaylist {
-                previous_cover: Some(url),
+                previous_cover,
                 cover,
                 ..
-            } if !matches!(cover, CoverChange::Unchanged) => Some((self.art.clone(), url.clone())),
+            } if !matches!(cover, CoverChange::Unchanged) => Some(previous_cover.clone()),
             _ => None,
         };
         let client = Arc::clone(&self.client);
         let native = Arc::clone(&self.native);
+        let art = self.art.clone();
         let background_api = Arc::clone(&self.background_api);
         let background = request.background();
         let events = self.events.clone();
@@ -1520,23 +1538,16 @@ impl Worker {
             } else {
                 None
             };
-            let Some(response) = handle(&client, &native, request).await else {
+            let Some(response) = handle(&client, &native, &art, &waker, request).await else {
                 return;
             };
-            if let Some((art, url)) = replace
+            if let Some(previous) = replaced
                 && let ApiResponse::PlaylistUpdated {
                     result: Ok(fresh), ..
                 } = &response
-                && fresh
-                    .as_ref()
-                    .is_none_or(|p| pick_image(&p.images, 64) == Some(&url))
+                && let Some(url) = outdated_cover(fresh.as_ref(), previous)
             {
-                let ctx = waker
-                    .0
-                    .ctx
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .clone();
+                let ctx = waker.ctx();
                 let _ = tokio::task::spawn_blocking(move || {
                     art.invalidate_cover(ctx.as_ref(), &url);
                 })
@@ -1593,10 +1604,24 @@ fn observe(scrobbler: &Mutex<Scrobbler>, state: &LocalState) -> Vec<Report> {
         .observe(song, position, duration, playing, now_ms)
 }
 
+/// The cover whose copies kept here an upload or a reset made outdated: the
+/// one the playlist has now, whose id the server may have used before, for
+/// the cover just replaced or for an older one. Navidrome from 0.64 on names
+/// every new upload alike until it has taken it in. With no answer about the
+/// playlist, it is the previous one.
+fn outdated_cover(fresh: Option<&Playlist>, previous: Option<String>) -> Option<String> {
+    match fresh {
+        Some(playlist) => pick_image(&playlist.images, 64).map(str::to_string),
+        None => previous,
+    }
+}
+
 /// One request, one answer.
 async fn handle(
     client: &SubsonicClient,
     native: &NativeClient,
+    art: &ArtLoader,
+    waker: &Waker,
     request: ApiRequest,
 ) -> Option<ApiResponse> {
     let response = match request {
@@ -1673,12 +1698,23 @@ async fn handle(
             id,
             offset,
             generation,
-        } => ApiResponse::PlaylistItems {
-            result: client.playlist_items(&id, offset, PLAYLIST_PAGE_SIZE).await,
-            id,
-            offset,
-            generation,
-        },
+        } => {
+            let read = client.whole_playlist(&id).await;
+            let (details, result) = match read {
+                Ok((playlist, rows)) => (
+                    (offset == 0).then_some(playlist),
+                    Ok(convert::slice(&rows, offset, PLAYLIST_PAGE_SIZE)),
+                ),
+                Err(error) => (None, Err(error)),
+            };
+            ApiResponse::PlaylistItems {
+                id,
+                offset,
+                generation,
+                details,
+                result,
+            }
+        }
         ApiRequest::PlaylistSample {
             id,
             offset,
@@ -1687,6 +1723,10 @@ async fn handle(
             result: client.playlist_items(&id, offset, PLAYLIST_PAGE_SIZE).await,
             id,
             generation,
+        },
+        ApiRequest::RecheckCover { url } => ApiResponse::CoverRechecked {
+            changed: art.recheck_cover(waker.ctx(), &url).await,
+            url,
         },
         ApiRequest::PlaylistHolds { id, uri } => ApiResponse::PlaylistHolds {
             result: client.playlist_holds(&id, &uri).await,
@@ -2129,6 +2169,24 @@ mod tests {
     use super::*;
     use crate::engine::{LocalTrack, Playback};
 
+    /// A cover saved here outdates the copies kept under the id it was given,
+    /// whichever cover they are of: Navidrome gives each upload the same one
+    /// at first. Only a playlist that could not be read has the id it had.
+    #[test]
+    fn a_saved_cover_outdates_what_was_kept_under_its_id() {
+        let replaced = || Some("sonic:art:64:pl-1_a".to_string());
+        let saved = Playlist {
+            images: convert::art_images_for("pl-1"),
+            ..Default::default()
+        };
+        assert_eq!(
+            outdated_cover(Some(&saved), replaced()).as_deref(),
+            Some("sonic:art:64:pl-1")
+        );
+        assert_eq!(outdated_cover(None, replaced()), replaced());
+        assert_eq!(outdated_cover(Some(&Playlist::default()), replaced()), None);
+    }
+
     /// A server that cannot answer still yields the words it gave before,
     /// however old, without renewing them, and never an old "none".
     #[tokio::test]
@@ -2378,7 +2436,16 @@ mod tests {
             reply("200 OK", json, &answer.to_string())
         });
         let (worker, _events) = worker("dropped-album", &server.base);
-        let ask = |request| handle(&worker.client, &worker.native, request);
+        let ask = |request| {
+            let Worker {
+                client,
+                native,
+                art,
+                waker,
+                ..
+            } = &worker;
+            handle(client, native, art, waker, request)
+        };
         let answer = ask(ApiRequest::AlbumSongs {
             id: "al".into(),
             target: crate::model::AlbumTarget::LikedSongs,

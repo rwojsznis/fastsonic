@@ -95,6 +95,7 @@ impl App {
         // so Retry sends only the cover and any newer changes.
         let (name, description, public) = editor.changes();
         let changed = name.is_some() || description.is_some() || public.is_some();
+        let cover = !matches!(editor.change, CoverChange::Unchanged);
         let mut updated = editor.original.as_ref().clone();
         if let Some(name) = name {
             updated.name = name;
@@ -125,24 +126,22 @@ impl App {
                 }
                 self.dialog = None;
                 self.toast("Playlist updated");
+                if cover {
+                    self.awaited_covers.forget(&updated.id);
+                    if let Some(url) = pick_image(&updated.images, 64) {
+                        self.reread_tint(url);
+                    }
+                }
             }
         }
+        self.awaited_covers
+            .outdate(&updated.id, self.load_generation);
         // Keep the loaded rows, scroll position and sidebar in place.
         if let Some(page) = self.playlist_pages.get_mut(&updated.id) {
             page.details_saved_at = Some(page.generation);
             page.playlist = Loadable::Loaded(updated.clone());
         }
-        if let Some(list) = self.library.playlists.get_mut()
-            && let Some(item) = list.iter_mut().find(|p| p.id == updated.id)
-        {
-            item.clone_from(&updated);
-        }
-        if let Some(results) = self.search.results.get_mut()
-            && let Some(list) = &mut results.playlists
-            && let Some(item) = list.items.iter_mut().find(|p| p.id == updated.id)
-        {
-            item.clone_from(&updated);
-        }
+        self.relist_playlist(&updated);
         if self.library.playlists.is_loading() {
             self.library.playlists = Loadable::NotLoaded;
             self.load_playlists();

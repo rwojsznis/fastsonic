@@ -271,10 +271,11 @@ impl ArtLoader {
 
     /// Lets the cover at `old` stand in for the one at `new` until that has
     /// a copy of its own. A server names a playlist's cover anew when its
-    /// songs change, and the placeholder must not show in between.
+    /// songs change, and the placeholder must not show in between. An upload
+    /// has its preview for that.
     pub fn replace_cover(&self, old: &str, new: &str) {
         let key = artwork(new);
-        if key == artwork(old) {
+        if key == artwork(old) || self.uploaded(new).is_some() {
             return;
         }
         let shown = self.has_copy(old) || self.uploaded(old).is_some();
@@ -300,14 +301,23 @@ impl ArtLoader {
     /// Navidrome can reuse a cover ID for changes in the same second.
     /// Called off the UI thread, before acknowledging the change.
     pub fn invalidate_cover(&self, ctx: Option<&egui::Context>, url: &str) {
-        let Some((_, id)) = parse_art_url(url) else {
+        if parse_art_url(url).is_none() {
             return;
-        };
+        }
         *self.upload.lock().unwrap_or_else(|p| p.into_inner()) = None;
         self.replaced
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(artwork(url).as_ref());
+        self.forget_cover(ctx, url);
+    }
+
+    /// Forgets every size of the cover at `url`: in memory, on the GPU and on
+    /// the disk. An upload's preview stays. Called off the UI thread.
+    fn forget_cover(&self, ctx: Option<&egui::Context>, url: &str) {
+        let Some((_, id)) = parse_art_url(url) else {
+            return;
+        };
         for size in crate::api::subsonic::convert::ART_REQUEST_SIZES {
             let request = art_url(id, size);
             self.discard(&request);
@@ -324,6 +334,40 @@ impl ArtLoader {
                 ctx.forget_image(uri);
             }
         }
+    }
+
+    /// Compares the cover at `url` with the server's, after a change that may
+    /// have given it another picture under the same id, and forgets it when
+    /// they differ. Answers whether they did.
+    pub async fn recheck_cover(&self, ctx: Option<egui::Context>, url: &str) -> bool {
+        let Some((_, id)) = parse_art_url(url) else {
+            return false;
+        };
+        let requests =
+            crate::api::subsonic::convert::ART_REQUEST_SIZES.map(|size| art_url(id, size));
+        let inner = Arc::clone(&self.inner);
+        let kept = tokio::task::spawn_blocking(move || {
+            requests.into_iter().find_map(|request| {
+                let bytes = std::fs::read(inner.cache_path(&request)).ok()?;
+                Some((request, bytes))
+            })
+        })
+        .await
+        .ok()
+        .flatten();
+        let differs = match &kept {
+            Some((request, bytes)) => match self.inner.download(request).await {
+                Ok(fresh) => fresh[..] != bytes[..],
+                Err(_) => return false,
+            },
+            // One still on its way may have been asked for before the change.
+            None => false,
+        };
+        if differs || kept.is_none() {
+            let (art, url) = (self.clone(), url.to_string());
+            let _ = tokio::task::spawn_blocking(move || art.forget_cover(ctx.as_ref(), &url)).await;
+        }
+        differs
     }
 
     pub fn upload_preview(&self, url: &str) -> Option<egui::TextureHandle> {
@@ -792,48 +836,8 @@ impl Inner {
                 // Read before asking: a discard while the request is out may
                 // be of the same bad bytes this response brings.
                 let discarded = self.discarded(uri);
-                let url = self.resolve(uri)?;
-                let mut response = self
-                    .request(&url)
-                    .send()
-                    .await
-                    .map_err(|error| without_credentials(error).to_string())?;
-                if !response.status().is_success() {
-                    return Err(format!("artwork request failed: {}", response.status()));
-                }
-                let content_type = response
-                    .headers()
-                    .get(reqwest::header::CONTENT_TYPE)
-                    .and_then(|value| value.to_str().ok())
-                    .unwrap_or_default()
-                    .to_string();
-                // Refuse oversized artwork as it arrives, not once it is all
-                // in memory.
-                if response
-                    .content_length()
-                    .is_some_and(|length| length > MAX_ART_BYTES as u64)
-                {
-                    return Err("artwork is too large".to_string());
-                }
-                let mut bytes = Vec::new();
-                while let Some(chunk) = response
-                    .chunk()
-                    .await
-                    .map_err(|error| without_credentials(error).to_string())?
-                {
-                    if bytes.len() + chunk.len() > MAX_ART_BYTES {
-                        return Err("artwork is too large".to_string());
-                    }
-                    bytes.extend_from_slice(&chunk);
-                }
-                if !looks_like_image(&content_type, &bytes) {
-                    // An error envelope where a cover should be. Say so, and
-                    // above all do not write it to the cache under the name
-                    // of a picture.
-                    return Err(server_art_error(&bytes));
-                }
                 // The loader and the file worker share one payload.
-                let bytes: Arc<[u8]> = Arc::from(bytes.as_ref());
+                let bytes: Arc<[u8]> = Arc::from(self.download(uri).await?);
                 let inner = Arc::clone(self);
                 let uri = uri.to_string();
                 let payload = Arc::clone(&bytes);
@@ -842,6 +846,50 @@ impl Inner {
                 bytes
             }
         };
+        Ok(bytes)
+    }
+
+    /// The bytes the server has for `uri` now, whatever is kept of it here.
+    async fn download(&self, uri: &str) -> Result<Vec<u8>, String> {
+        let url = self.resolve(uri)?;
+        let mut response = self
+            .request(&url)
+            .send()
+            .await
+            .map_err(|error| without_credentials(error).to_string())?;
+        if !response.status().is_success() {
+            return Err(format!("artwork request failed: {}", response.status()));
+        }
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        // Refuse oversized artwork as it arrives, not once it is all in
+        // memory.
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_ART_BYTES as u64)
+        {
+            return Err("artwork is too large".to_string());
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|error| without_credentials(error).to_string())?
+        {
+            if bytes.len() + chunk.len() > MAX_ART_BYTES {
+                return Err("artwork is too large".to_string());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if !looks_like_image(&content_type, &bytes) {
+            // An error envelope where a cover should be. Say so, and above
+            // all do not write it to the cache under the name of a picture.
+            return Err(server_art_error(&bytes));
+        }
         Ok(bytes)
     }
 
@@ -1853,6 +1901,8 @@ mod tests {
             preview.clone(),
         );
         assert_eq!(art.nearest_copy(&uploaded, 64), None);
+        art.replace_cover(&composed, &uploaded);
+        assert_eq!(art.nearest_copy(&uploaded, 64), None);
         let shown = |url: &str| art.upload_preview(url).map(|texture| texture.id());
         assert_eq!(shown(&uploaded), Some(preview.id()));
 
@@ -1862,6 +1912,61 @@ mod tests {
         assert_eq!(shown(&composed), None);
         art.replace_cover(&edited, &again);
         assert_eq!(shown(&again), Some(preview.id()), "none was painted since");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A cover whose id outlived a change is held against the server's. Its
+    /// copies stay while that is the same picture or cannot be had, and go
+    /// when it is another, or when none was kept to tell by. An upload's
+    /// preview is of the server's picture already.
+    #[test]
+    fn a_cover_is_forgotten_once_the_server_has_another_under_its_id() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let dir = std::env::temp_dir().join(format!("fastsonic-recheck-{}", std::process::id()));
+        let art = local_loader(&runtime, &dir);
+        let ctx = egui::Context::default();
+        let [small, large] = [128, 640].map(|size| art_url("pl-1", size));
+        let is_kept = || art.has_copy(&small) || art.cached_file(&large).is_some();
+        for (kept, served, changed, stays) in [
+            (Some("a cover"), Some("a cover"), false, true),
+            (Some("a cover"), None, false, true),
+            (Some("a cover"), Some("another"), true, false),
+            (None, None, false, false),
+        ] {
+            let server = served.map(|served| {
+                let (url, server) =
+                    runtime.block_on(serve_artwork(served.as_bytes().to_vec(), true));
+                let host = url.strip_suffix("/cover").unwrap();
+                let credentials = Credentials::from_pair(host, "admin", "salt", "token");
+                art.set_credentials(Some(credentials));
+                server
+            });
+            if server.is_none() {
+                art.set_credentials(None);
+            }
+            for url in [&small, &large] {
+                if let Some(kept) = kept {
+                    std::fs::write(art.inner.cache_path(url), kept).unwrap();
+                }
+                art.note_texture(url, &scaled_uri(url, 64), 64, 64);
+            }
+            let preview = ctx.load_texture(
+                "upload",
+                egui::ColorImage::filled([8, 8], egui::Color32::RED),
+                COVER_TEXTURE,
+            );
+            art.show_upload(
+                &crate::api::subsonic::convert::art_images_for("pl-1"),
+                preview,
+            );
+            let url = art_url("pl-1", 64);
+            let found = runtime.block_on(art.recheck_cover(Some(ctx.clone()), &url));
+            assert_eq!((found, is_kept()), (changed, stays), "{kept:?} {served:?}");
+            assert!(art.upload_preview(&url).is_some());
+            if let Some(server) = server {
+                runtime.block_on(server).unwrap();
+            }
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

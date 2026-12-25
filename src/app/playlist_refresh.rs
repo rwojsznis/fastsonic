@@ -18,6 +18,7 @@
 
 use std::collections::BTreeSet;
 
+use super::playlist_cover::replace_cover;
 use super::*;
 use crate::api::models::PlaylistItem;
 use crate::backend::ApiResult;
@@ -80,10 +81,7 @@ impl App {
             && self.budget != crate::power::Budget::Background
             && !self.settings.winamp_window
             && self.lyrics_fullscreen.is_none();
-        let reachable = self.is_connected()
-            && !self.offline
-            && (self.network_online || !self.follows_reachability);
-        if !shown || !reachable {
+        if !shown || !self.is_reachable() {
             return None;
         }
         let page = self.playlist_pages.get_mut(id)?;
@@ -109,6 +107,11 @@ impl App {
         None
     }
 
+    /// Whether the server can be asked something of its own accord.
+    pub(super) fn is_reachable(&self) -> bool {
+        self.is_connected() && !self.offline && (self.network_online || !self.follows_reachability)
+    }
+
     /// Compares the page that a check was for with what the server lists,
     /// and reads the playlist again when its songs may have changed.
     pub(super) fn playlists_listed(&mut self, generation: u64, result: ApiResult<Vec<Playlist>>) {
@@ -119,6 +122,7 @@ impl App {
                 return;
             }
         };
+        self.take_awaited_playlists(generation, &listed);
         let Some((id, page)) = self
             .playlist_pages
             .iter_mut()
@@ -128,7 +132,7 @@ impl App {
         };
         let (Some(listed), Some(held)) = (
             listed.into_iter().find(|listed| listed.id == *id),
-            page.playlist.get_mut(),
+            page.playlist.get(),
         ) else {
             return;
         };
@@ -139,10 +143,10 @@ impl App {
             let id = id.clone();
             self.backend
                 .api(ApiRequest::WholePlaylist { id, generation });
-        } else if listed.valid_until.is_none() && !listed.images.is_empty() {
+        } else if listed.valid_until.is_none() {
             // Navidrome from 0.64 on gives a playlist its new cover some
             // seconds after the change that called for one.
-            replace_images(self.backend.art(), &mut held.images, listed.images);
+            self.take_listed_playlist(listed);
         }
     }
 
@@ -206,17 +210,17 @@ impl App {
         if !page.is_current(generation) {
             return;
         }
-        if let Some(held) = page.playlist.get_mut() {
+        if let Some(held) = page.playlist.get() {
             // Another pick from the same songs is no better than the cover on
             // screen, which stays. Any other is one that somebody changed.
-            if !cover_repicked || !same_songs(&page.items, &rows) {
-                let fresh = std::mem::take(&mut playlist.images);
-                replace_images(self.backend.art(), &mut held.images, fresh);
+            if cover_repicked && same_songs(&page.items, &rows) {
+                playlist.images.clone_from(&held.images);
             }
-            playlist.images = std::mem::take(&mut held.images);
+            replace_cover(self.backend.art(), &held.images, &playlist.images);
         }
-        page.playlist = Loadable::Loaded(playlist);
         let held = (page.items.items != rows).then(|| std::mem::take(&mut page.items.items));
+        page.playlist = Loadable::Loaded(playlist.clone());
+        self.relist_playlist(&playlist);
         self.note_saved(starred_flags(&rows));
         if let Some(held) = held {
             self.take_whole_playlist(id, rows);
@@ -261,19 +265,6 @@ fn cover_repicked(listed: &Playlist, read: &Playlist) -> bool {
     // not pick covers again. With no new pick there is no telling.
     let picked_again = read.valid_until != listed.valid_until;
     !picked_again || read.images != listed.images
-}
-
-/// Gives a playlist its new cover. The one it had stands in for it until the
-/// new one is there to paint.
-fn replace_images(
-    art: &crate::images::ArtLoader,
-    held: &mut Vec<crate::api::models::Image>,
-    fresh: Vec<crate::api::models::Image>,
-) {
-    if let (Some(old), Some(new)) = (pick_image(held, 64), pick_image(&fresh, 64)) {
-        art.replace_cover(old, new);
-    }
-    *held = fresh;
 }
 
 /// Whether `rows` holds the songs of `held`, in the same order. Rows of
