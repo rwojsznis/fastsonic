@@ -5284,23 +5284,40 @@ mod tests {
         app.backend.shutdown();
     }
 
-    /// How long the last of a few frames of a window of `size` asks to wait
-    /// for the next one. The first ones settle start-up work that asks for
-    /// frames of its own, and each is a second on from the last, so an
-    /// easing is over by then.
-    fn settled_delay(ctx: &egui::Context, app: &mut App, size: egui::Vec2) -> std::time::Duration {
-        let mut delay = std::time::Duration::MAX;
+    /// How long a window rests between frames, where `frame` draws one and
+    /// answers how long it asks to wait for the next. The first ones settle
+    /// start-up work that asks for frames of its own. After those, a cover
+    /// that has loaded or a thread that reports in still asks for one at
+    /// once, however late a slow machine gets to it, so that one is drawn
+    /// too. A window that never rests answers zero.
+    fn settled(mut frame: impl FnMut() -> std::time::Duration) -> std::time::Duration {
+        let mut delay = std::time::Duration::ZERO;
         for _ in 0..4 {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
-                time: Some(ctx.input(|input| input.time) + 1.0),
-                ..Default::default()
-            };
-            let mut output = ctx.run_ui(input, |ui| app.frame_ui(ui));
-            output.textures_delta.clear();
-            delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            delay = frame();
+        }
+        let start = Instant::now();
+        while delay.is_zero() && start.elapsed() < std::time::Duration::from_secs(5) {
+            delay = frame();
         }
         delay
+    }
+
+    /// Draws a window of `size` a second on from its last frame, so an easing
+    /// is over by then, and answers how long it asks to wait for the next.
+    fn next_frame_in(ctx: &egui::Context, app: &mut App, size: egui::Vec2) -> std::time::Duration {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            time: Some(ctx.input(|input| input.time) + 1.0),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| app.frame_ui(ui));
+        output.textures_delta.clear();
+        output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    }
+
+    /// How long a window of `size` rests between frames.
+    fn settled_delay(ctx: &egui::Context, app: &mut App, size: egui::Vec2) -> std::time::Duration {
+        settled(|| next_frame_in(ctx, app, size))
     }
 
     /// A notice too long for the mini player's marquee moves through it
@@ -5336,8 +5353,11 @@ mod tests {
         let mut delay_at = |age: f32| {
             app.toasts.clear();
             app.toast("Added to queue");
-            app.toasts[0].created = Instant::now() - Duration::from_secs_f32(age);
-            settled_delay(&ctx, &mut app, egui::vec2(1280.0, 800.0))
+            settled(|| {
+                // However long the frame before took.
+                app.toasts[0].created = Instant::now() - Duration::from_secs_f32(age);
+                next_frame_in(&ctx, &mut app, egui::vec2(1280.0, 800.0))
+            })
         };
         let held = delay_at(1.0);
         assert!(held > Duration::from_secs(1), "between its fades: {held:?}");
@@ -7696,15 +7716,14 @@ mod tests {
         let item = song("sonic:track:a", "A song");
         let context = RowContext::Uris(std::sync::Arc::from([item.uri().to_owned()]));
         for (width, thin) in [(520.0, true), (520.0, false), (900.0, false)] {
-            let mut delay = std::time::Duration::ZERO;
             let mut shown = false;
-            for frame in 1..=3 {
+            let delay = settled(|| {
                 let input = egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
                         egui::vec2(width, 400.0),
                     )),
-                    time: Some(f64::from(frame)),
+                    time: Some(ctx.input(|input| input.time) + 1.0),
                     ..Default::default()
                 };
                 let mut output = ctx.run_ui(input, |ui| {
@@ -7732,12 +7751,12 @@ mod tests {
                     );
                 });
                 output.textures_delta.clear();
-                delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
                 shown = output.shapes.iter().any(|shape| {
                     matches!(&shape.shape, egui::Shape::Text(text)
                         if text.galley.job.text == "3 days ago")
                 });
-            }
+                output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+            });
             assert!(shown, "the date is drawn at {width}, thin: {thin}");
             assert!(
                 delay > std::time::Duration::from_secs(60 * 60),
