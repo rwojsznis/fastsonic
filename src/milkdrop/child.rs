@@ -20,7 +20,7 @@ use glutin_winit::DisplayBuilder;
 use raw_window_handle::HasWindowHandle;
 use serde::{Deserialize, Serialize};
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
+use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, Position};
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{Key, NamedKey};
@@ -1003,6 +1003,57 @@ fn report(event: &Event) {
     }
 }
 
+/// Moves the window to the middle of the primary screen when its own middle
+/// is on none of the screens connected now, as after the screen its saved
+/// spot was on is unplugged or moved. It has no title bar to look for, and is
+/// measured where the system put it.
+fn keep_on_a_screen(window: &Window) {
+    // Wayland does not say where a window is; it places windows itself.
+    let Ok(at) = window.outer_position() else {
+        return;
+    };
+    let screens: Vec<_> = window
+        .primary_monitor()
+        .into_iter()
+        .chain(window.available_monitors())
+        .map(|screen| on_desktop(screen.position(), screen.size(), screen.scale_factor()))
+        .collect();
+    let window_at = on_desktop(at, window.outer_size(), window.scale_factor());
+    let Some(to) = recentred(window_at, &screens) else {
+        return;
+    };
+    window.set_outer_position(if cfg!(target_os = "macos") {
+        Position::Logical(LogicalPosition::new(to.x.into(), to.y.into()))
+    } else {
+        Position::Physical(PhysicalPosition::new(to.x as i32, to.y as i32))
+    });
+}
+
+/// Where a window or a screen lies on the desktop they share. That is laid
+/// out in physical pixels, except on macOS, where it is in points and winit
+/// multiplies each by its own scale.
+fn on_desktop(at: PhysicalPosition<i32>, size: PhysicalSize<u32>, scale: f64) -> egui::Rect {
+    let unit = if cfg!(target_os = "macos") {
+        scale as f32
+    } else {
+        1.0
+    };
+    egui::Rect::from_min_size(
+        egui::pos2(at.x as f32, at.y as f32) / unit,
+        egui::vec2(size.width as f32, size.height as f32) / unit,
+    )
+}
+
+/// Where to move `window` to, or `None` to leave it: the middle of the first
+/// of `screens`, the primary one, once its own middle is on none of them.
+fn recentred(window: egui::Rect, screens: &[egui::Rect]) -> Option<egui::Pos2> {
+    let primary = screens.first()?;
+    let seen = screens
+        .iter()
+        .any(|screen| screen.contains(window.center()));
+    (!seen).then(|| (primary.center() - window.size() / 2.0).round())
+}
+
 /// Builds the window, a GL context and surface for it, and projectM. With
 /// frames to publish, the window only exists to hold the context, and never
 /// shows.
@@ -1031,6 +1082,11 @@ pub(super) fn build(
         })
         .map_err(|error| format!("no GL config: {error}"))?;
     let window = window.ok_or_else(|| "the window was not created".to_string())?;
+    // A saved spot on a screen that has since been unplugged or moved would
+    // leave the window where nobody can see it.
+    if args.pos.is_some() && args.frames.is_none() {
+        keep_on_a_screen(&window);
+    }
 
     let raw = window
         .window_handle()
@@ -1254,6 +1310,64 @@ mod tests {
         for what in [Status::Fps, Status::Song, Status::Preset] {
             assert!(child.corner_lines(what).is_empty(), "and off again");
         }
+    }
+
+    /// A rectangle by its top left corner and its size.
+    fn rect(x: f32, y: f32, width: f32, height: f32) -> egui::Rect {
+        egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(width, height))
+    }
+
+    /// A window whose saved spot was on a screen that is gone opens in the
+    /// middle of the primary one, and one that is seen stays where it was,
+    /// on whichever screen that is.
+    #[test]
+    fn a_window_on_no_screen_goes_to_the_middle_of_the_primary_one() {
+        let primary = rect(0.0, 0.0, 1920.0, 1080.0);
+        let right = rect(1920.0, 0.0, 1920.0, 1080.0);
+        let left = rect(-1920.0, 0.0, 1920.0, 1080.0);
+        let middle = Some(egui::pos2(640.0, 300.0));
+
+        let on_right = rect(2100.0, 100.0, 640.0, 480.0);
+        assert_eq!(recentred(on_right, &[primary, right]), None);
+        assert_eq!(recentred(on_right, &[primary]), middle);
+        let on_left = rect(-807.0, 93.0, 640.0, 480.0);
+        assert_eq!(recentred(on_left, &[primary, left]), None);
+        assert_eq!(recentred(on_left, &[primary, right]), middle);
+        assert_eq!(recentred(on_left, &[]), None, "nowhere to move it");
+
+        // Partly over an edge, its middle decides.
+        let mostly_seen = rect(-100.0, 93.0, 640.0, 480.0);
+        assert_eq!(recentred(mostly_seen, &[primary]), None);
+        let a_sliver = rect(1840.0, 93.0, 640.0, 480.0);
+        assert_eq!(recentred(a_sliver, &[primary]), middle);
+
+        // A 4K primary at 200% and a smaller screen at 100% to its right,
+        // with the window across both and its middle on the smaller one.
+        let large = rect(0.0, 0.0, 3840.0, 2160.0);
+        let small = rect(3840.0, 0.0, 1920.0, 1080.0);
+        let across = rect(3210.0, 0.0, 1280.0, 1920.0);
+        assert_eq!(recentred(across, &[large, small]), None);
+    }
+
+    /// A window left on an unplugged screen at 100% has pixels that a screen
+    /// at 200% would seem to hold. macOS lays them out in points, so there it
+    /// is found lost; elsewhere pixels are what the desktop is laid out in.
+    #[test]
+    fn places_are_compared_in_the_units_of_the_desktop() {
+        let place = |x, width, height, scale| {
+            on_desktop(
+                PhysicalPosition::new(x, 0),
+                PhysicalSize::new(width, height),
+                scale,
+            )
+        };
+        let window = place(2000, 640, 480, 1.0);
+        let retina = place(0, 3456, 2234, 2.0);
+        assert_eq!(
+            recentred(window, &[retina]).is_some(),
+            cfg!(target_os = "macos")
+        );
+        assert_eq!(place(0, 640, 480, 1.0), rect(0.0, 0.0, 640.0, 480.0));
     }
 
     /// FPS uses elapsed time and requires at least two frames.
