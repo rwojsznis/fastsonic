@@ -8438,6 +8438,150 @@ mod tests {
         app.backend.shutdown();
     }
 
+    /// The minimums one frame asks for in a window `size` points large, on a
+    /// monitor of `monitor` points at the scale `scale`.
+    fn minimums_asked(
+        ctx: &egui::Context,
+        app: &mut App,
+        size: egui::Vec2,
+        scale: f32,
+        monitor: egui::Vec2,
+    ) -> (Vec<egui::Vec2>, egui::FullOutput) {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        let viewport = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+        viewport.native_pixels_per_point = Some(scale);
+        viewport.monitor_size = Some(monitor);
+        let mut output = ctx.run_ui(input, |ui| app.frame_ui(ui));
+        output.textures_delta.clear();
+        let asked = output.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                egui::ViewportCommand::MinInnerSize(size) => Some(*size),
+                _ => None,
+            })
+            .collect();
+        (asked, output)
+    }
+
+    /// The window is held to its minimum in pixels, so another scale means
+    /// asking again: a 760-point minimum set at 150% would keep the window
+    /// 1140 points wide on a monitor at 100%. The first frame asks too, on
+    /// the sign-in page as well.
+    #[test]
+    fn the_minimum_is_asked_for_again_at_another_scale() {
+        for signed_in in [true, false] {
+            let ctx = egui::Context::default();
+            let mut app = test_app("minimum-scale");
+            app.attach(&ctx);
+            if signed_in {
+                crate::demo::populate(&mut app);
+            }
+            let mut asked = |scale: f32, monitor: f32| {
+                let size = egui::vec2(1064.0, 800.0);
+                let monitor = egui::vec2(monitor, 1920.0);
+                minimums_asked(&ctx, &mut app, size, scale, monitor).0
+            };
+            let base = egui::Vec2::from(crate::window::MAIN_MIN_SIZE);
+            assert_eq!(asked(1.5, 1706.0), [base], "with no panel raising it");
+            assert_eq!(asked(1.5, 1706.0), [], "once");
+            assert_eq!(asked(1.0, 1080.0), [base], "on the 100% monitor");
+            assert_eq!(asked(1.0, 1080.0), []);
+            app.backend.shutdown();
+        }
+    }
+
+    /// At the minimum a narrow monitor gives the window, beside the Library
+    /// and the Queue, nothing in the top bar is drawn over anything else.
+    #[test]
+    fn the_top_bar_never_overlaps_at_the_minimum_a_narrow_monitor_allows() {
+        use egui::accesskit::Role;
+        // 1080 pixels at 100%, 125% and 150%, and a window tiled anywhere
+        // in between.
+        for (width, monitor) in [
+            (956.0, 1080.0),
+            (900.0, 1080.0),
+            (848.0, 864.0),
+            (800.0, 864.0),
+            (760.0, 720.0),
+        ] {
+            for update in [false, true] {
+                let ctx = egui::Context::default();
+                ctx.enable_accesskit();
+                let mut app = test_app("narrow-monitor-top-bar");
+                app.attach(&ctx);
+                crate::demo::populate(&mut app);
+                app.search.query = "Bonobo".into();
+                app.show_queue_panel = true;
+                app.update = update.then(|| crate::updates::Release {
+                    version: "9.9.9".into(),
+                    url: "https://example.invalid/release".into(),
+                });
+                let mut tree = None;
+                let mut minimum = None;
+                for _ in 0..4 {
+                    let (asked, output) = minimums_asked(
+                        &ctx,
+                        &mut app,
+                        egui::vec2(width, 800.0),
+                        1.0,
+                        egui::vec2(monitor, 1536.0),
+                    );
+                    minimum = asked.last().map(|size| size.x).or(minimum);
+                    tree = output.platform_output.accesskit_update;
+                }
+                assert!(
+                    minimum.is_some_and(|minimum| minimum <= (monitor - 16.0_f32).max(760.0)),
+                    "the window may be this narrow: {minimum:?}"
+                );
+                let panel = |id: &str| {
+                    let state = egui::containers::panel::PanelState::load(&ctx, egui::Id::new(id));
+                    f64::from(state.unwrap().size().x)
+                };
+                let page = panel("sidebar")..=f64::from(width) - panel("queue-panel");
+                let bar =
+                    f64::from(crate::theme::top_bar_height() + crate::theme::titlebar_inset(&ctx));
+                let mut controls: Vec<_> = tree
+                    .unwrap()
+                    .nodes
+                    .iter()
+                    .filter(|(_, node)| {
+                        matches!(
+                            node.role(),
+                            Role::Button | Role::TextInput | Role::SearchInput
+                        )
+                    })
+                    .filter_map(|(_, node)| {
+                        Some((node.label().unwrap_or_default().to_owned(), node.bounds()?))
+                    })
+                    .filter(|(_, at)| at.y1 <= bar && at.x0 >= *page.start() && at.x0 < *page.end())
+                    .collect();
+                controls.sort_by(|a, b| a.1.x0.total_cmp(&b.1.x0));
+                assert!(controls.len() >= 4, "{controls:?}");
+                assert!(
+                    controls
+                        .iter()
+                        .any(|(label, _)| label == "What do you want to play?"),
+                    "search stays: {controls:?}"
+                );
+                for pair in controls.windows(2) {
+                    assert!(
+                        pair[0].1.x1 <= pair[1].1.x0 + 0.5,
+                        "{:?} is drawn over {:?} at {width}, update={update}",
+                        pair[1],
+                        pair[0]
+                    );
+                }
+                let last = &controls.last().unwrap().1;
+                assert!(last.x1 <= *page.end(), "the bar ends inside the page");
+                app.backend.shutdown();
+            }
+        }
+    }
+
     /// A narrow window takes width from the side panels before the top bar
     /// runs out of room, and the widths the listener chose come back once
     /// the window widens. With the Queue open, the window's minimum grows to

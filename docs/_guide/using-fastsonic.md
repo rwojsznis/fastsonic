@@ -43,7 +43,9 @@ and two albums that share a name stay apart.
 When the window narrows, Library, Queue and Lyrics give up width before the
 top bar runs out of room, and return to the widths you chose once it widens.
 With Queue or Lyrics open, the window cannot be made narrower than the room
-they need beside the page.
+they need beside the page, unless the monitor is narrower than that. The top
+bar then leaves out what does not fit, starting with Settings, which the
+account menu has too, and MilkDrop, which has its shortcut.
 
 ### Playlist covers
 

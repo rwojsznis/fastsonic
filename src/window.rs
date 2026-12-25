@@ -822,6 +822,13 @@ pub fn usable_size(size: [f32; 2]) -> Option<[f32; 2]> {
         .then_some(size)
 }
 
+/// The least the main window is ever held to, in egui points at egui's
+/// `zoom`. A larger zoom makes [`MAIN_MIN_SIZE`] larger on the screen, so a
+/// monitor too small for it falls back to the room it takes at no zoom.
+pub fn least_size(zoom: f32) -> egui::Vec2 {
+    egui::Vec2::from(MAIN_MIN_SIZE) / zoom.max(1.0)
+}
+
 /// The size, in egui points at egui's `zoom`, to give back a main window
 /// whose inner size `inner` the system left under the minimum, or `None`
 /// when it is not. Windows does this when the monitor the window was on goes
@@ -829,11 +836,10 @@ pub fn usable_size(size: [f32; 2]) -> Option<[f32; 2]> {
 /// which no drag could make, so it is too small to find or use. Only the
 /// edges under the minimum grow; a size of zero is a window not shown.
 pub fn refit_size(inner: egui::Vec2, zoom: f32) -> Option<egui::Vec2> {
-    let size = inner * zoom;
-    let min = egui::Vec2::from(MAIN_MIN_SIZE);
+    let min = least_size(zoom);
     // A point of slack for rounding between physical pixels and points.
-    let under = size.x < min.x - 1.0 || size.y < min.y - 1.0;
-    (under && size.x > 0.0 && size.y > 0.0).then(|| size.max(min) / zoom)
+    let under = inner.x < min.x - 1.0 || inner.y < min.y - 1.0;
+    (under && inner.x > 0.0 && inner.y > 0.0).then(|| inner.max(min))
 }
 
 static FIXED_SIZE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1167,6 +1173,10 @@ mod tests {
         // egui's zoom shrinks the points the window is measured in.
         assert_eq!(refit_size(vec2(200.0, 200.0), 2.0), Some(min / 2.0));
         assert_eq!(refit_size(min / 2.0, 2.0), None);
+        // Zoomed out, the minimum is as much smaller as the interface, and a
+        // window dragged down to it is not grown again.
+        assert_eq!(refit_size(min, 0.5), None);
+        assert_eq!(refit_size(vec2(400.0, 300.0), 0.5), Some(min));
         for size in [min, min - vec2(0.5, 0.5), vec2(1240.0, 800.0)] {
             assert_eq!(refit_size(size, 1.0), None);
         }

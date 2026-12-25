@@ -1227,10 +1227,16 @@ fn native_options(
                 // surface fills the window; the standard frame is the default.
                 .with_decorations(main_window_decorated(fastsonic::window::custom_titlebar()))
                 .with_inner_size(size)
-                .with_min_inner_size(inner_size.unwrap_or(fastsonic::window::MAIN_MIN_SIZE))
                 .with_fullscreen(fullscreen);
             if inner_size.is_some() {
-                viewport = viewport.with_max_inner_size(size);
+                viewport = viewport.with_min_inner_size(size).with_max_inner_size(size);
+            } else if !cfg!(windows) {
+                // On Windows this minimum would be held in pixels of the
+                // monitor the window is created on, before it moves to its
+                // saved place: a 760-point one at 150% keeps a window on a
+                // 100% monitor 1140 wide. The first frame sets it there, once
+                // the window's own scale is known (`ui::keep_room_for_panels`).
+                viewport = viewport.with_min_inner_size(fastsonic::window::MAIN_MIN_SIZE);
             }
             viewport
         }
@@ -2254,6 +2260,18 @@ mod native_window_tests {
             options.viewport.max_inner_size,
             Some(egui::vec2(760.0, 800.0))
         );
+    }
+
+    /// Windows holds a minimum given at creation in pixels of the monitor
+    /// the window is created on, so there the first frame sets it instead.
+    #[test]
+    fn a_window_on_windows_waits_for_its_own_scale_before_its_minimum() {
+        let viewport = native_options(false, None, None).viewport;
+        assert_eq!(
+            viewport.min_inner_size,
+            (!cfg!(windows)).then_some(fastsonic::window::MAIN_MIN_SIZE.into())
+        );
+        assert_eq!(viewport.max_inner_size, None);
     }
 
     #[test]

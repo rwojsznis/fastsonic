@@ -87,9 +87,49 @@ fn topbar_fit(room: f32, controls: f32, labelled: f32, icons: f32) -> TopbarFit 
     let labels = room - controls - labelled >= SEARCH_FLOOR;
     let badges = if labels { labelled } else { icons };
     TopbarFit {
-        search: (room - controls - badges).clamp(SEARCH_MIN, ideal),
+        // Never wider than what is left: on the narrowest page not even
+        // SEARCH_MIN fits.
+        search: (room - controls - badges).clamp(0.0, ideal),
         labels,
     }
+}
+
+/// The controls at the right end that make way, one at a time in this order,
+/// when a window held narrow by its monitor leaves less than `least_width`.
+/// Settings is in the account menu too and MilkDrop has its shortcut.
+/// Listening activity is nowhere else, so it is the last button to go.
+const YIELDING: [Yielding; 5] = [
+    Yielding::Settings,
+    Yielding::Visualizer,
+    Yielding::Listeners,
+    Yielding::Spinner,
+    Yielding::Update,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Yielding {
+    Settings,
+    Visualizer,
+    Listeners,
+    Spinner,
+    Update,
+}
+
+/// How many of the `YIELDING` controls to leave out so the rest fits beside
+/// the narrowest search field. `needed` is the room everything asks for with
+/// that field, and `widths` what each control gives back, 0 when it is away.
+fn controls_to_drop(room: f32, mut needed: f32, widths: [f32; YIELDING.len()]) -> usize {
+    if needed <= room {
+        return 0;
+    }
+    // With this little room, keep the field and the first control apart.
+    needed += ITEM_SPACING;
+    let mut dropped = 0;
+    while needed > room && dropped < widths.len() {
+        needed -= widths[dropped];
+        dropped += 1;
+    }
+    dropped
 }
 
 /// What a badge asks of the bar, including the spacing before it.
@@ -284,24 +324,42 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 .backend
                 .activity()
                 .busy(std::time::Duration::from_millis(1000));
-            let controls = RIGHT_CONTROLS_WIDTH
-                + if busy {
-                    SPINNER_SIZE + ITEM_SPACING
-                } else {
-                    0.0
-                };
+            let spinner_width = if busy {
+                SPINNER_SIZE + ITEM_SPACING
+            } else {
+                0.0
+            };
+            let update_width = |labels: bool| badge_width(update_galley.as_ref(), labels);
+            let controls = RIGHT_CONTROLS_WIDTH + spinner_width;
             let search_room = (ui.available_width() - window_controls.topbar_width).max(0.0);
             // What sits before the field: the page padding, the navigation
             // buttons, and any window buttons. The panels beside the page
             // keep room for it (`least_width`).
             let lead = width - ui.available_width() + window_controls.topbar_width;
             ui.ctx().data_mut(|data| data.insert_temp(lead_id(), lead));
-            let fit = topbar_fit(
-                search_room,
-                controls,
-                badge_width(update_galley.as_ref(), true),
-                badge_width(update_galley.as_ref(), false),
-            );
+            let button = ICON_BUTTON_SIZE + ITEM_SPACING;
+            let widths = YIELDING.map(|control| match control {
+                Yielding::Settings | Yielding::Visualizer | Yielding::Listeners => button,
+                Yielding::Spinner => spinner_width,
+                Yielding::Update => update_width(false),
+            });
+            let everything = controls + update_width(false);
+            let dropped = controls_to_drop(search_room, everything + SEARCH_MIN, widths);
+            let shows = |control: Yielding| !YIELDING[..dropped].contains(&control);
+            let fit = if dropped == 0 {
+                topbar_fit(
+                    search_room,
+                    controls,
+                    update_width(true),
+                    update_width(false),
+                )
+            } else {
+                let freed: f32 = widths[..dropped].iter().sum();
+                TopbarFit {
+                    search: (search_room - ITEM_SPACING - (everything - freed)).max(0.0),
+                    labels: false,
+                }
+            };
             let search_width = fit.search;
             let id = egui::Id::new("global-search");
             let before = app.search.query.clone();
@@ -453,62 +511,66 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         }
                     });
                 ui.add_space(4.0);
-                if theme::icon_button(
-                    ui,
-                    Icon::Settings,
-                    ICON_BUTTON_ICON,
-                    palette.secondary,
-                    palette.text,
-                    "Settings",
-                )
-                .clicked()
+                if shows(Yielding::Settings)
+                    && theme::icon_button(
+                        ui,
+                        Icon::Settings,
+                        ICON_BUTTON_ICON,
+                        palette.secondary,
+                        palette.text,
+                        "Settings",
+                    )
+                    .clicked()
                 {
                     app.actions.push(Action::Open(Page::Settings));
                 }
-                if theme::icon_button(
-                    ui,
-                    Icon::AudioLines,
-                    ICON_BUTTON_ICON,
-                    if app.settings.milkdrop_open {
-                        palette.accent
-                    } else {
-                        palette.secondary
-                    },
-                    palette.text,
-                    super::keys::platform_shortcut(
-                        "MilkDrop visualiser (Ctrl+Shift+K)",
-                        "MilkDrop visualiser (Cmd+Shift+K)",
-                    ),
-                )
-                .clicked()
+                if shows(Yielding::Visualizer)
+                    && theme::icon_button(
+                        ui,
+                        Icon::AudioLines,
+                        ICON_BUTTON_ICON,
+                        if app.settings.milkdrop_open {
+                            palette.accent
+                        } else {
+                            palette.secondary
+                        },
+                        palette.text,
+                        super::keys::platform_shortcut(
+                            "MilkDrop visualiser (Ctrl+Shift+K)",
+                            "MilkDrop visualiser (Cmd+Shift+K)",
+                        ),
+                    )
+                    .clicked()
                 {
                     app.actions.push(Action::ToggleWinampMilkdrop);
                 }
-                if theme::icon_button(
-                    ui,
-                    Icon::Users,
-                    ICON_BUTTON_ICON,
-                    if app.show_listeners_panel {
-                        palette.accent
-                    } else {
-                        palette.secondary
-                    },
-                    palette.text,
-                    super::listeners::TITLE,
-                )
-                .clicked()
+                if shows(Yielding::Listeners)
+                    && theme::icon_button(
+                        ui,
+                        Icon::Users,
+                        ICON_BUTTON_ICON,
+                        if app.show_listeners_panel {
+                            palette.accent
+                        } else {
+                            palette.secondary
+                        },
+                        palette.text,
+                        super::listeners::TITLE,
+                    )
+                    .clicked()
                 {
                     app.actions.push(Action::ToggleListenersPanel);
                 }
                 // A quiet spinner once the app has been talking to the server for a
                 // while, long enough that fast requests never flash it.
-                if busy {
+                if busy && shows(Yielding::Spinner) {
                     theme::spinner(ui, SPINNER_SIZE, palette.secondary)
                         .on_hover_text("Waiting for the server…");
                 }
                 // A newer release. Most people never visit a releases page,
                 // so the app says so, quietly, until they do.
                 if let (Some(galley), Some(update)) = (update_galley, update)
+                    && shows(Yielding::Update)
                     && badge(ui, &palette, Icon::Info, galley, fit.labels)
                         .on_hover_text(format!(
                             "Version {} is available. Open its GitHub release.",
@@ -595,6 +657,30 @@ mod topbar_fit_tests {
         assert!(!fit.labels);
         assert_eq!(fit.search, SEARCH_MIN);
         assert!(controls + CHIP + fit.search <= room);
+    }
+
+    /// Below the least width, controls make way one at a time, only as many
+    /// as it takes, and never while everything fits.
+    #[test]
+    fn a_bar_below_its_least_width_leaves_out_what_does_not_fit() {
+        let button = ICON_BUTTON_SIZE + ITEM_SPACING;
+        let spinner = SPINNER_SIZE + ITEM_SPACING;
+        let widths = [button, button, button, spinner, CHIP];
+        let all: f32 = widths.iter().sum();
+        let needed = least_width_after(0.0);
+        assert_eq!(controls_to_drop(needed, needed, widths), 0);
+        assert_eq!(controls_to_drop(needed - 1.0, needed, widths), 1);
+        assert_eq!(controls_to_drop(needed - 40.0, needed, widths), 2);
+        // A control that is away gives nothing back, so the next one goes too.
+        let idle = [button, button, button, 0.0, CHIP];
+        assert_eq!(
+            controls_to_drop(needed - 3.0 * button, needed, widths),
+            4,
+            "the spinner is enough"
+        );
+        assert_eq!(controls_to_drop(needed - 3.0 * button, needed, idle), 5);
+        assert_eq!(controls_to_drop(needed - all, needed, widths), 5);
+        assert_eq!(controls_to_drop(0.0, needed, widths), 5);
     }
 
     #[test]

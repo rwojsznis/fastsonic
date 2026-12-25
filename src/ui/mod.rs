@@ -22,7 +22,7 @@ pub mod winamp;
 
 use std::sync::Arc;
 
-use egui::{Align2, Color32, Context, CornerRadius, Frame, Id, Margin, Rect, Stroke, vec2};
+use egui::{Align2, Color32, Context, CornerRadius, Frame, Id, Margin, Rect, Stroke, Vec2, vec2};
 
 use crate::api::models::pick_image;
 use crate::app::App;
@@ -43,6 +43,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if !signed_in {
         player_bar::end_tint_session(ctx);
         login::show(app, ui, connecting);
+        keep_room_for_panels(app, ctx);
         toasts(app, ctx, 20.0);
         window_controls(ui, &app.palette);
         window_resize(ui);
@@ -96,16 +97,31 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     window_resize(ui);
 }
 
-/// The main window's narrowest width with these panels open: their least
-/// widths and the page's.
-fn main_min_width(page: f32, sidebar: bool, right_panel: bool) -> f32 {
+/// The room, in points, the largest window a monitor holds leaves for its own
+/// frame, and for a title bar, menu bar or taskbar above and below it.
+const AROUND_A_WINDOW: Vec2 = vec2(16.0, 80.0);
+
+/// The main window's smallest size with these panels open, in points at
+/// egui's `zoom`: their least widths and the page's, but no more than the
+/// monitor holds. A very small monitor still gets `window::least_size`.
+fn main_min_size(
+    page: f32,
+    sidebar: bool,
+    right_panel: bool,
+    monitor: Option<Vec2>,
+    zoom: f32,
+) -> Vec2 {
     let sidebar = if sidebar { SIDEBAR_MIN_WIDTH } else { 0.0 };
     let right = if right_panel {
         theme::SIDE_PANEL_MIN_WIDTH
     } else {
         0.0
     };
-    (sidebar + right + page).max(crate::window::MAIN_MIN_SIZE[0])
+    let wanted = vec2(sidebar + right + page, 0.0).max(crate::window::MAIN_MIN_SIZE.into());
+    let held = monitor
+        .filter(|size| size.is_finite() && size.x > 0.0 && size.y > 0.0)
+        .map_or(Vec2::INFINITY, |size| (size - AROUND_A_WINDOW).floor());
+    wanted.min(held).max(crate::window::least_size(zoom))
 }
 
 /// The sidebar's narrowest width.
@@ -114,7 +130,8 @@ pub(crate) const SIDEBAR_MIN_WIDTH: f32 = 210.0;
 /// Raise the window's minimum width while the Queue or Lyrics panel is open,
 /// so even at its narrowest the page beside the panels keeps the room its
 /// top bar needs, and lower it again once they close. Window managers that
-/// tile ignore the minimum; the panels still give way there.
+/// tile ignore the minimum; the panels still give way there. The monitor caps
+/// it, so a portrait one can hold the window.
 ///
 /// Full-screen lyrics draw no sidebar or side panel, so they ask for no room
 /// for them. A screen narrower than the panels' minimum, such as a portrait
@@ -124,23 +141,23 @@ fn keep_room_for_panels(app: &App, ctx: &Context) {
     if crate::window::fixed_size() {
         return;
     }
-    let panels = app.lyrics_fullscreen.is_none();
-    let width = main_min_width(
+    let panels = app.lyrics_fullscreen.is_none() && app.is_connected() && app.user.is_some();
+    let size = main_min_size(
         topbar::least_width(ctx),
         panels && app.settings.sidebar_visible,
         panels && (app.show_queue_panel || app.show_lyrics_panel || app.show_listeners_panel),
+        ctx.input(|input| input.viewport().monitor_size),
+        ctx.zoom_factor(),
     )
     .round();
-    let id = Id::new("main-min-width");
-    let sent = ctx.data(|data| data.get_temp::<f32>(id));
-    // The window starts at MAIN_MIN_SIZE, so there is nothing to send until
-    // the panels need more.
-    if sent.unwrap_or(crate::window::MAIN_MIN_SIZE[0]) != width {
-        ctx.data_mut(|data| data.insert_temp(id, width));
-        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(vec2(
-            width,
-            crate::window::MAIN_MIN_SIZE[1],
-        )));
+    let id = Id::new("main-min-size");
+    // The window is held to it in pixels, so it is sent on the first frame
+    // and again whenever the display's scale or the zoom changes, even while
+    // the size in points stays the same.
+    let target = (size, ctx.pixels_per_point());
+    if ctx.data(|data| data.get_temp::<(Vec2, f32)>(id)) != Some(target) {
+        ctx.data_mut(|data| data.insert_temp(id, target));
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(size));
     }
 }
 
@@ -1002,6 +1019,61 @@ fn toasts(app: &mut App, ctx: &egui::Context, bottom_offset: f32) {
                     });
             }
         });
+}
+
+#[cfg(test)]
+mod main_min_size_tests {
+    use super::*;
+
+    /// The panels ask for more than a portrait monitor holds, and get what
+    /// it does hold; a small one keeps the base minimum.
+    #[test]
+    fn the_minimum_fits_a_portrait_monitor() {
+        let size = |monitor: Option<Vec2>| main_min_size(600.0, true, true, monitor, 1.0);
+        let wanted = size(None);
+        assert!(wanted.x > 1080.0 && wanted.y == 520.0, "{wanted:?}");
+        for monitor in [1080.0, 864.0] {
+            let held = size(Some(vec2(monitor, 1920.0)));
+            assert_eq!(held, vec2(monitor - 16.0, 520.0));
+        }
+        assert_eq!(size(Some(vec2(2560.0, 1440.0))), wanted);
+        assert_eq!(size(Some(vec2(720.0, 1280.0))), vec2(760.0, 520.0));
+        for unknown in [0.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(size(Some(vec2(unknown, unknown))), wanted, "{unknown}");
+        }
+        assert_eq!(
+            main_min_size(0.0, false, false, None, 1.0),
+            vec2(760.0, 520.0)
+        );
+    }
+
+    /// A zoom makes the interface, and so its minimum, larger on the screen,
+    /// but a laptop's screen at twice the size still holds the window, and
+    /// never at less than the minimum without a zoom.
+    #[test]
+    fn the_minimum_at_a_large_zoom_still_fits_the_monitor() {
+        let laptop = vec2(1440.0, 900.0);
+        for zoom in [0.5, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5] {
+            for panel in [false, true] {
+                let points = main_min_size(440.0, true, panel, Some(laptop / zoom), zoom);
+                let on_screen = points * zoom;
+                assert!(
+                    on_screen.x < laptop.x && on_screen.y < laptop.y,
+                    "{on_screen:?} at {zoom}"
+                );
+                let least = Vec2::from(crate::window::MAIN_MIN_SIZE) * zoom.min(1.0);
+                assert!(
+                    on_screen.x >= least.x - 0.1 && on_screen.y >= least.y - 0.1,
+                    "{on_screen:?} at {zoom}"
+                );
+            }
+        }
+        // Where the monitor has the room, the minimum is the interface's own.
+        assert_eq!(
+            main_min_size(440.0, true, false, Some(laptop / 1.5), 1.5),
+            vec2(760.0, 520.0)
+        );
+    }
 }
 
 #[cfg(test)]
