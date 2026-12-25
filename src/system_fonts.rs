@@ -627,8 +627,18 @@ const WINDOWS_INTERFACE: &[&str] = &["malgun gothic"];
 /// for that script and as an interface face, one point behind a face that
 /// names the script and calls itself sans, so an installed Noto face still
 /// wins and any other face that maps the script loses.
+///
+/// Most of the Chinese, Japanese and Korean ones do end in "UI", but any
+/// installed font that calls itself sans would tie with them and could win on
+/// its file name. TI-Nspire Sans, from a calculator's software, did, and draws
+/// many Han characters as blanks.
 #[cfg(not(target_os = "macos"))]
 const WINDOWS_SCRIPT_FACES: &[(&str, &str)] = &[
+    ("cjk", "microsoft yahei ui"),
+    ("cjk", "microsoft jhenghei ui"),
+    ("cjk", "yu gothic ui"),
+    ("cjk", "meiryo ui"),
+    ("cjk", "malgun gothic"),
     ("tai le", "microsoft tai le"),
     ("new tai lue", "microsoft new tai lue"),
     ("tibetan", "microsoft himalaya"),
@@ -1455,6 +1465,18 @@ mod ranking_tests {
                     "{interface} over {other} for {hint}"
                 );
             }
+        }
+        for interface in [
+            "microsoft yahei ui",
+            "microsoft jhenghei ui",
+            "yu gothic ui",
+            "meiryo ui",
+            "malgun gothic",
+        ] {
+            assert!(
+                score(interface, "cjk") < score("ti-nspire sans", "cjk"),
+                "{interface} over TI-Nspire Sans"
+            );
         }
         // A novelty face loses even to a plain face that is not sans.
         assert!(score("arial", "armenian") < score("comic sans ms", "armenian"));
