@@ -13,6 +13,7 @@ pub(super) const SIDEBAR_SHORTCUT: &str = platform_shortcut("Ctrl+B", "Cmd+B");
 pub(super) const QUIT_SHORTCUT: &str = platform_shortcut("Ctrl+Q", "Cmd+Q");
 pub(super) const WINAMP_SHORTCUT: &str = platform_shortcut("Ctrl+M", "Cmd+Shift+M");
 pub(super) const MILKDROP_SHORTCUT: &str = platform_shortcut("Ctrl+Shift+K", "Cmd+Shift+K");
+pub(super) const PALETTE_SHORTCUT: &str = platform_shortcut("Ctrl+K", "Cmd+K");
 
 pub fn handle(app: &mut App, ctx: &egui::Context) {
     // A focused song row still takes Ctrl+arrow and plain shortcuts to
@@ -29,6 +30,9 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
         None
     };
     let songs_picked = app.picked_rows(app.page()).is_some();
+    // Where the palette cannot open, a text field keeps Ctrl+K. Pressed again
+    // over the open palette it changes nothing.
+    let palette_key = super::palette::can_open(app) || super::palette::is_open(app);
     let mut actions = Vec::new();
     ctx.input_mut(|input| {
         // With songs picked, Shift+Q is the song list's: it queues them.
@@ -106,6 +110,14 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             Key::Slash,
             Action::ShowDialog(Dialog::Shortcuts),
         );
+        if palette_key {
+            let query = String::new();
+            key(
+                Modifiers::COMMAND,
+                Key::K,
+                Action::ShowDialog(Dialog::Palette { query }),
+            );
+        }
         // In a text field these keys move the caret: Ctrl or Alt by a word,
         // Cmd to the end of the line, Up and Down to the end of the text.
         // Taking them here skipped songs while a search was being typed.
@@ -305,6 +317,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ),
     (platform_shortcut("Ctrl+F  or  /", "Cmd+F  or  /"), "Search"),
     (SIDEBAR_SHORTCUT, "Show or hide the sidebar"),
+    (PALETTE_SHORTCUT, "Go to a page, playlist or recent search"),
     ("Alt+←  /  Alt+→", "Back or forward"),
     ("Page Up  /  Page Down", "Scroll the page"),
     ("Home  /  End", "Top or bottom of the page"),
@@ -545,9 +558,9 @@ mod tests {
     #[test]
     fn shortcut_constants_name_the_platform_modifier() {
         let expected = if cfg!(target_os = "macos") {
-            ["Cmd+B", "Cmd+Q", "Cmd+Shift+M", "Cmd+Shift+K"]
+            ["Cmd+B", "Cmd+Q", "Cmd+Shift+M", "Cmd+Shift+K", "Cmd+K"]
         } else {
-            ["Ctrl+B", "Ctrl+Q", "Ctrl+M", "Ctrl+Shift+K"]
+            ["Ctrl+B", "Ctrl+Q", "Ctrl+M", "Ctrl+Shift+K", "Ctrl+K"]
         };
         assert_eq!(
             [
@@ -555,6 +568,7 @@ mod tests {
                 QUIT_SHORTCUT,
                 WINAMP_SHORTCUT,
                 MILKDROP_SHORTCUT,
+                PALETTE_SHORTCUT,
             ],
             expected
         );
@@ -830,6 +844,17 @@ mod tests {
             press(&mut app, Key::B, command),
             format!("{:?}", [Action::ToggleSidebar]),
             "the sidebar shortcut still toggles the sidebar"
+        );
+        assert_eq!(
+            press(&mut app, Key::K, shift),
+            format!("{:?}", [Action::ToggleWinampMilkdrop]),
+            "the MilkDrop shortcut is not the palette's"
+        );
+        let query = String::new();
+        assert_eq!(
+            press(&mut app, Key::K, command),
+            format!("{:?}", [Action::ShowDialog(Dialog::Palette { query })]),
+            "the palette shortcut opens the palette"
         );
         app.backend.shutdown();
         let _ = std::fs::remove_dir_all(root);

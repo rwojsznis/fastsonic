@@ -15,6 +15,7 @@ pub enum MenuCommand {
     ToggleMute,
     Home,
     Search,
+    Palette,
     LikedSongs,
     Sidebar,
     Queue,
@@ -211,6 +212,11 @@ mod mac_impl {
             #[unsafe(method(focusSearch:))]
             fn focus_search(&self, _sender: &NSObject) {
                 push_command(MenuCommand::Search);
+            }
+
+            #[unsafe(method(openPalette:))]
+            fn open_palette(&self, _sender: &NSObject) {
+                push_command(MenuCommand::Palette);
             }
 
             #[unsafe(method(openLikedSongs:))]
@@ -625,6 +631,14 @@ mod mac_impl {
             ns_string!("Search"),
             Some(sel!(focusSearch:)),
             ns_string!("f"),
+            Some(NSEventModifierFlags::Command),
+            Some(target),
+        ));
+        view_menu.addItem(&create_item(
+            mtm,
+            ns_string!("Go to Page or Playlist…"),
+            Some(sel!(openPalette:)),
+            ns_string!("k"),
             Some(NSEventModifierFlags::Command),
             Some(target),
         ));

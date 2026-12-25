@@ -7,6 +7,10 @@ use crate::model::{Action, CoverChange, Dialog, Loadable, PlaylistEditor};
 use crate::theme;
 
 pub fn show(app: &mut App, ctx: &egui::Context) {
+    super::palette::show(app, ctx);
+    if super::palette::is_open(app) {
+        return;
+    }
     let Some(dialog) = app.dialog.clone() else {
         return;
     };
@@ -28,19 +32,15 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         });
     let response = egui::Modal::new(egui::Id::new("dialog"))
         .frame(frame)
-        .backdrop_color(egui::Color32::from_black_alpha(if palette.dark {
-            150
-        } else {
-            80
-        }))
+        .backdrop_color(backdrop(&palette))
         .show(ctx, |ui| {
             let cover = matches!(&dialog, Dialog::EditPlaylist(editor)
                 if !matches!(editor.uploaded, Loadable::NotLoaded));
             let room = ctx.content_rect().width() - 64.0;
             ui.set_width(if cover { 510.0_f32.min(room) } else { 420.0 });
             match dialog {
-                // Drawn by cover_art above.
-                Dialog::CoverArt { .. } => {}
+                // Drawn above, each in a modal of its own.
+                Dialog::CoverArt { .. } | Dialog::Palette { .. } => {}
                 Dialog::CreatePlaylist { .. } => create_playlist(app, ui),
                 Dialog::EditPlaylist(_) => edit_playlist(app, ui),
                 Dialog::ConfirmDeletePlaylist { id, name, owned } => {
@@ -140,6 +140,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     if response.should_close() {
         app.actions.push(Action::CloseDialog);
     }
+}
+
+/// What dims the page behind a dialog.
+pub(super) fn backdrop(palette: &theme::Palette) -> egui::Color32 {
+    egui::Color32::from_black_alpha(if palette.dark { 150 } else { 80 })
 }
 
 /// A page's header cover, as large as the window allows, over the dimmed

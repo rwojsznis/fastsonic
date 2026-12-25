@@ -2049,7 +2049,10 @@ impl App {
     }
 
     fn reset_data(&mut self) {
-        if matches!(self.dialog, Some(Dialog::EditPlaylist(_))) {
+        if matches!(
+            self.dialog,
+            Some(Dialog::EditPlaylist(_) | Dialog::Palette { .. })
+        ) {
             self.dialog = None;
         }
         self.library = Library {
@@ -5925,12 +5928,18 @@ impl App {
                 | Action::OpenUri(_)
                 | Action::OpenUrl(_)
                 | Action::FocusSearch
+                | Action::Search(_)
                 | Action::Back
                 | Action::Forward
                 | Action::SignOut
                 | Action::ToggleWinampWindow
                 | Action::ToggleListenersPanel
         ) {
+            // Whether by one of its rows or past it, the listener has gone
+            // somewhere, which is all the palette was open for.
+            if crate::ui::palette::is_open(self) {
+                self.dialog = None;
+            }
             // Not ToggleQueuePanel: in full-screen lyrics it opens and closes
             // the queue column instead of leaving the view.
             // These all ask for a window of their own, so a trip from a skin
@@ -6349,6 +6358,9 @@ impl App {
             }
             Action::AddAlbum { album, target } => self.add_album(&album, target),
             Action::ShowDialog(Dialog::EditPlaylist(editor)) => self.open_playlist_editor(editor),
+            Action::ShowDialog(Dialog::Palette { query }) => {
+                crate::ui::palette::open(self, ctx, query);
+            }
             Action::ShowDialog(dialog) => self.dialog = Some(dialog),
             Action::CloseDialog => {
                 if !matches!(&self.dialog, Some(Dialog::EditPlaylist(editor)) if editor.saving) {
@@ -17497,6 +17509,19 @@ mod tests {
             app.now_playing().expect("playing").playing,
             "the second toggle must see the first pause, not the drawing snapshot"
         );
+    }
+
+    /// The palette's rows belong to the account they were read from, and its
+    /// field would be left over the sign-in card.
+    #[test]
+    fn the_end_of_a_session_closes_the_palette() {
+        let mut app = headless_app();
+        app.dialog = Some(Dialog::Palette {
+            query: "night".into(),
+        });
+        app.handle_auth(AuthStatus::SignedOut);
+        assert!(app.dialog.is_none());
+        app.backend.shutdown();
     }
 
     #[test]

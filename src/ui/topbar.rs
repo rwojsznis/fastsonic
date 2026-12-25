@@ -363,7 +363,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             let search_width = fit.search;
             let id = egui::Id::new("global-search");
             let before = app.search.query.clone();
-            if app.search.focus_requested {
+            // Under a dialog, and still in the frame after it has closed,
+            // egui gives the field no keyboard, so the request waits.
+            if app.search.focus_requested
+                && ui.memory(|memory| memory.allows_interaction(ui.layer_id()))
+            {
                 app.search.focus_requested = false;
                 // As in browsers, select the query on focus so typing replaces
                 // it. Apply the selection before the field draws: egui handles

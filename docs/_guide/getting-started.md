@@ -53,6 +53,7 @@ Click it again to choose playlists, then select **Done**.
 | --- | --- |
 | Play or pause | `Space` |
 | Search | `/` or `Ctrl+F` |
+| Go to a page, playlist or recent search | `Ctrl+K` |
 | Queue | `Q` |
 | Lyrics | `L` |
 | Full-screen lyrics | `F` |

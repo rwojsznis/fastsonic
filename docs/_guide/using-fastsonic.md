@@ -154,6 +154,10 @@ server lists under the artist without crediting them as an album artist.
 
 ## Keyboard input
 
+Ctrl+K (Cmd+K on macOS) opens a field over the page: type part of the name of
+a page, playlist or recent search, and Enter goes there. Up and Down choose
+another match, Escape or a click outside closes it, and it runs no commands.
+
 In a playlist, album or Liked Songs, Up and Down move between songs in the
 order shown and select the song they land on, Shift with Up or Down extends
 or shrinks the selection, Enter plays the focused song, and Tab reaches the

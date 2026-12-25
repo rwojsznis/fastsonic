@@ -35,7 +35,8 @@ struct Cli {
     demo_page: Option<String>,
 
     /// Extra demo surfaces: a comma-separated list of `queue`, `playing-next`,
-    /// `recents`, `shortcuts`, `create`, `edit-playlist`, `light`, `system-light`, `system-dark`,
+    /// `recents`, `shortcuts`, `palette` (or `palette=TEXT`, with that typed into it), `create`,
+    /// `edit-playlist`, `light`, `system-light`, `system-dark`,
     /// `focus`, `resume`, `lyrics`, `lyrics-fullscreen`, `player-bar-spectrum`,
     /// `player-bar-waveform`, `scripts`, `rtl`, `signed-out`, `connecting`, `library-list` and
     /// `library-grid` (each also `-narrow` or `-wide`), `collection-loading`,
@@ -1480,6 +1481,9 @@ impl Shell {
                     MenuCommand::ToggleMute => Action::ToggleMute,
                     MenuCommand::Home => Action::Open(Page::Home),
                     MenuCommand::Search => Action::FocusSearch,
+                    MenuCommand::Palette => Action::ShowDialog(Dialog::Palette {
+                        query: String::new(),
+                    }),
                     MenuCommand::LikedSongs => Action::Open(Page::LikedSongs),
                     MenuCommand::Sidebar => Action::ToggleSidebar,
                     MenuCommand::Queue => Action::ToggleQueuePanel,

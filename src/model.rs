@@ -999,6 +999,11 @@ pub enum Dialog {
         owned: bool,
     },
     Shortcuts,
+    /// The palette Ctrl+K opens, with what is typed into it. See
+    /// `ui::palette`.
+    Palette {
+        query: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

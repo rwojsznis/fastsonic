@@ -491,7 +491,7 @@ right-to-left titles, `signed-out` and `connecting`, for the sign-in card,
 cards in a 380, 230 or 440 pixel sidebar with the artwork collapsed,
 `library-by-you`, for the playlists with **By You** on, `listeners` and
 `listeners-empty`, for the Listening activity panel with sample people or
-none,
+none, `palette`, for the field Ctrl+K opens (`palette=TEXT` types into it),
 `collection-loading`, for a playlist, album or artist page still waiting for
 its details, `home-loading`, for Home while its shelves are still loading,
 `system-light` and `system-dark`, for Follow system with Catppuccin Latte

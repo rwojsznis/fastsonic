@@ -1061,6 +1061,11 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
                 app.queue_tab = QueueTab::Recents;
             }
             "shortcuts" => app.dialog = Some(Dialog::Shortcuts),
+            // `palette=TEXT` has the text typed into it.
+            surface if surface == "palette" || surface.starts_with("palette=") => {
+                let query = surface["palette".len()..].trim_start_matches('=').into();
+                app.dialog = Some(Dialog::Palette { query });
+            }
             "edit-playlist" => {
                 let playlist = app.playlist_pages["pl1"].playlist.get().unwrap();
                 app.open_playlist_editor(Box::new(PlaylistEditor::new(playlist)));
@@ -2608,6 +2613,47 @@ mod tests {
         timed(&ctx, &mut app, 55.4, vec![key(egui::Key::V)]);
         assert!(!app.immersive());
         assert!(!app.milkdrop_behind_lyrics(), "V is the backdrop's own key");
+        app.backend.shutdown();
+    }
+
+    /// Ctrl+K opens the palette over MilkDrop alone too. There V and N are
+    /// the picture's keys and any click leaves it, but not under the palette.
+    #[cfg(feature = "milkdrop")]
+    #[test]
+    fn the_palette_opens_over_milkdrop_alone_and_closes_back_to_it() {
+        let (ctx, mut app) = immersive_app("immersive-palette");
+        let mut t = 10.0;
+        let mut step = |app: &mut App, events| {
+            t += 0.1;
+            timed(&ctx, app, t, events)
+        };
+        app.actions.push(Action::EnterImmersive);
+        for _ in 0..3 {
+            step(&mut app, Vec::new());
+        }
+        assert!(app.immersive());
+        let far = egui::pos2(1000.0, 60.0);
+        for click in [false, true] {
+            let shortcut = keyboard(egui::Key::K, egui::Modifiers::COMMAND);
+            step(&mut app, vec![shortcut]);
+            for (key, letter) in [(egui::Key::V, "v"), (egui::Key::N, "n")] {
+                let key = keyboard(key, egui::Modifiers::NONE);
+                step(&mut app, vec![key, egui::Event::Text(letter.into())]);
+            }
+            let text = step(&mut app, Vec::new());
+            assert!(text.iter().any(|text| text == "vn"), "{text:?}");
+            assert!(text.iter().any(|text| text.contains("“vn”")), "{text:?}");
+            if click {
+                step(&mut app, vec![egui::Event::PointerMoved(far)]);
+                step(&mut app, pointer_click(far, egui::PointerButton::Primary));
+            } else {
+                let esc = keyboard(egui::Key::Escape, egui::Modifiers::NONE);
+                step(&mut app, vec![esc]);
+            }
+            assert!(app.dialog.is_none(), "closed by a click: {click}");
+            step(&mut app, Vec::new());
+            assert!(app.immersive(), "closed by a click: {click}");
+        }
         app.backend.shutdown();
     }
 

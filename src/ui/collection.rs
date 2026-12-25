@@ -1045,8 +1045,11 @@ pub fn table(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
         &picked_songs,
         &picked_positions,
     );
-    // Escape clears the current selection.
-    if !picked.is_empty() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+    // Escape clears the current selection, unless it is closing a dialog.
+    if app.dialog.is_none()
+        && !picked.is_empty()
+        && ui.input(|input| input.key_pressed(egui::Key::Escape))
+    {
         app.clear_picked_rows();
     }
     if let Some(slot) = move_slot {

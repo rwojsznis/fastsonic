@@ -9,6 +9,7 @@ pub mod library;
 pub(crate) mod listeners;
 pub mod login;
 pub mod lyrics;
+pub mod palette;
 pub mod player_bar;
 pub mod queue;
 pub mod radio;
