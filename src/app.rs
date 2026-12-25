@@ -1746,7 +1746,7 @@ impl App {
         for event in events {
             // Offline, as in demo mode, only colours read from cover art
             // and what the disk answers come through: the backend still
-            // reads and clears those there.
+            // reads, clears and opens those there.
             if self.offline
                 && !matches!(
                     event,
@@ -1754,6 +1754,7 @@ impl App {
                         | Event::Accent { .. }
                         | Event::StorageMeasured { .. }
                         | Event::AudioCacheCleared(_)
+                        | Event::FolderNotOpened { .. }
                 )
             {
                 continue;
@@ -1854,6 +1855,9 @@ impl App {
                             self.toast_error(format!("Couldn't clear the audio cache: {error}"));
                         }
                     }
+                }
+                Event::FolderNotOpened { folder, error } => {
+                    self.toast_error(format!("Couldn't open {}: {error}", folder.display()));
                 }
                 Event::UpdateChecked { manual, result } => {
                     self.update_checking = false;
@@ -2980,11 +2984,10 @@ impl App {
     }
 
     /// Creates a config folder if needed and opens it in the file manager.
-    fn open_folder(&mut self, folder: std::path::PathBuf) {
-        let opened = std::fs::create_dir_all(&folder).and_then(|()| crate::opener::open(&folder));
-        if let Err(error) = opened {
-            self.toast_error(format!("Couldn't open {}: {error}", folder.display()));
-        }
+    /// The backend does it, because on Linux the launcher can wait until the
+    /// file manager quits, and the window would freeze until then.
+    fn open_folder(&self, folder: std::path::PathBuf) {
+        self.backend.send(Command::OpenFolder(folder));
     }
 
     /// Muting here is remembering the volume and setting it to zero.
@@ -15862,6 +15865,43 @@ mod tests {
             sizes: [crate::storage::Size::Bytes(13); 3],
         }]);
         assert_eq!(app.storage_usage.sizes, [crate::storage::Size::Checking; 3]);
+        app.backend.shutdown();
+    }
+
+    /// The backend opens the skins, MilkDrop and themes folders, so the
+    /// window never waits for a file manager the launcher runs itself, and
+    /// demo mode's offline backend still does. A folder that will not open
+    /// is named. A file in each folder's place keeps the test from opening
+    /// a file manager.
+    #[test]
+    fn a_folder_opens_off_the_ui_thread_offline_too_and_is_named_when_it_cannot() {
+        let mut app = headless_app();
+        let ctx = egui::Context::default();
+        app.offline = true;
+        app.backend.set_offline(true);
+        for (action, folder) in [
+            (Action::OpenSkinsFolder, app.dirs.skins_dir()),
+            (Action::OpenMilkdropFolder, app.dirs.milkdrop_dir()),
+            (Action::OpenThemesFolder, app.dirs.themes_dir()),
+        ] {
+            let _ = std::fs::remove_dir_all(&folder);
+            std::fs::create_dir_all(folder.parent().unwrap()).unwrap();
+            std::fs::write(&folder, "").unwrap();
+            app.toasts.clear();
+
+            app.apply(action, &ctx);
+            assert!(app.toasts.is_empty(), "the UI thread tried {folder:?}");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while app.toasts.is_empty() {
+                assert!(Instant::now() < deadline, "{folder:?} never answered");
+                std::thread::sleep(Duration::from_millis(5));
+                app.handle_events();
+            }
+            let toast = app.toasts.last().unwrap();
+            assert_eq!(toast.kind, ToastKind::Error);
+            let expected = format!("Couldn't open {}: ", folder.display());
+            assert!(toast.message.starts_with(&expected), "{}", toast.message);
+        }
         app.backend.shutdown();
     }
 }

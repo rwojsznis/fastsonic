@@ -491,6 +491,9 @@ pub enum Command {
     /// Empty the audio cache: through the cache that owns it, so its budget
     /// keeps count, or the folder itself when none does.
     ClearAudioCache(Option<Arc<crate::engine::Cache>>),
+    /// Create a folder if needed and open it in the file manager, off the UI
+    /// thread: on Linux the launcher can wait until the file manager quits.
+    OpenFolder(std::path::PathBuf),
 }
 
 /// What a sign-in attempt produced, on its way back to the command loop.
@@ -553,6 +556,11 @@ pub enum Event {
     },
     /// The audio cache was emptied, freeing this many bytes, or why not.
     AudioCacheCleared(Result<u64, String>),
+    /// A folder from [`Command::OpenFolder`] could not be made or opened.
+    FolderNotOpened {
+        folder: std::path::PathBuf,
+        error: String,
+    },
     /// A playlist's items as last cached, with the snapshot they belong to.
     PlaylistCache {
         account_id: String,
@@ -741,8 +749,8 @@ impl Backend {
     }
 
     /// Stops server-bound commands from leaving the process; artwork,
-    /// storage on the disk and shutdown still work. Used by the demo mode
-    /// and by headless tests.
+    /// folders and storage on the disk and shutdown still work. Used by the
+    /// demo mode and by headless tests.
     #[cfg_attr(not(any(test, feature = "demo")), allow(dead_code))]
     pub fn set_offline(&mut self, offline: bool) {
         self.offline = offline;
@@ -756,6 +764,7 @@ impl Backend {
                     | Command::ChoosePlaylistCover { .. }
                     | Command::MeasureStorage { .. }
                     | Command::ClearAudioCache(_)
+                    | Command::OpenFolder(_)
                     | Command::Shutdown
             )
         {
@@ -946,6 +955,7 @@ impl Worker {
                 }
                 Command::MeasureStorage { generation } => self.measure_storage(generation),
                 Command::ClearAudioCache(cache) => self.clear_audio_cache(cache),
+                Command::OpenFolder(folder) => self.open_folder(folder),
             }
         }
         if let Some(engine) = self.engine.take() {
@@ -982,6 +992,24 @@ impl Worker {
             };
             let _ = events.send(Event::AudioCacheCleared(result));
             waker.wake();
+        });
+    }
+
+    /// Makes a folder if needed and opens it, on a thread of its own rather
+    /// than a blocking one of the runtime's, which quitting would wait for:
+    /// where the launcher runs the file manager itself, it is there until the
+    /// file manager quits.
+    fn open_folder(&self, folder: std::path::PathBuf) {
+        let events = self.events.clone();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            if let Err(error) =
+                std::fs::create_dir_all(&folder).and_then(|()| crate::opener::open(&folder))
+            {
+                let error = error.to_string();
+                let _ = events.send(Event::FolderNotOpened { folder, error });
+                waker.wake();
+            }
         });
     }
 
