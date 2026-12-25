@@ -1086,3 +1086,198 @@ Declined:
   `97830440`, `6f44a068`, `ac64efc0`, `fbda30df`), Takt (`b79098ee`), the
   website and its installer (`aa1b4767`, `b6f90f7c`, `51f08e84`) and the
   release itself (`231797af`).
+
+## Sync through upstream 0.19.0
+
+`upstream/v0.19.0` is recorded as the second parent of the Fastsonic sync
+commit. Every portable commit in the range was ported in its own fork
+commit, whose message names the upstream commit and how it was adapted.
+About half the range is Soloist, Connect devices, Spotify's own services,
+the beta channel, packaging and translations.
+
+Taken and adapted to Fastsonic:
+
+- Lyrics:
+  - The sung line fills word by word where the lyrics time their words
+    (`6fff2a6a`, `826c216c`, and the motion pin of `aeedc257`). Here the
+    server is asked for the words' times (`enhanced`), stamps it left in the
+    text are read too, and the words are coloured in the finished line, where
+    upstream lays them out one by one.
+  - A song with no lyrics is asked about again after a week, not a month
+    (`9217b4d2`). Upstream changed LRCLIB's answers only; here the server's
+    follow the same rule.
+  - The dash before a featured artist goes too when a song is looked up on
+    LRCLIB (`f33cf7b0`).
+  - The title and artists by the cover in full screen open their pages
+    (`121209bb`).
+  - Paused lyrics without timing no longer repaint the window at full rate
+    (`7cd65143`).
+- Playlists:
+  - The playlist on screen picks up changes made in another app, without
+    losing the scroll position, the filter, the sort or the picked songs
+    (`bf10fdc3`). Upstream reads the playlist's header; here one
+    `getPlaylists` every five minutes says whether to read it again.
+  - A playlist's saved songs show, and play, while the server has not
+    answered or cannot be reached (`fae75426`).
+  - A new playlist shows the songs it was created with (`a53b0ad9`). The
+    same race was open to every playlist edited while its rows were read.
+  - The heart's checklist finds the playing song in playlists that were
+    never opened (`7b5c2ea3`). Subsonic has to answer each one whole, so
+    one look reads at most 20.
+  - A playlist's cover, song count and version follow its songs, on its page
+    and in the Library (`a3e46075`). Upstream asks for one playlist's images;
+    here the answer that rereads the songs has them, and the list of
+    playlists is asked again for the cover that Navidrome 0.64 and later make
+    some seconds later. A cover saved in the fork's own editor stays, and
+    copies kept under the id it gets are dropped.
+  - The header says that a playlist is private (`dafd7200`). Its count of
+    saves has nothing to go by on a Subsonic server.
+- Song lists:
+  - Sort by artist, from the Title heading (`cba090d8`).
+  - A heading above each disc of a multi-disc album, with the title an
+    OpenSubsonic server has for it (`2d150732`).
+  - An artist's page leads to their songs you liked (`47c05c3e`, `5d5b5367`).
+    Upstream avoids loading all of Liked Songs for it; `getStarred2` answers
+    with every one at once, so here the count is exact and all of the list
+    plays. A song liked while the list is here no longer empties it.
+- A sleep timer in the playing song's menu (`772e73b6`, `1c831859`).
+  Upstream works out the end of a song from the clock; here the engine
+  stops between two songs, so nothing of the next one is heard. That one
+  can wait for hours, so a play is now dated from when it is first heard.
+- A palette that goes to a page, playlist or recent search with Ctrl+K, or
+  Cmd+K on macOS (`0f5bf816`, `ddb860fa`), with Your top songs where upstream
+  has podcasts.
+- The player bar and top bar:
+  - The song's format moves from a badge to a line under its artist
+    (`76cf9e68`), after getting its own tooltip back (`d29c1041`). The
+    fork's engine names it, and a song still opening keeps the line's room.
+  - Listening activity and the mini player's button trade places
+    (`d629144e`).
+  - Pause cancels a play that waits for the engine to connect (`ecfdd8a9`,
+    `e2782721`). Here the queue the last session left stays owed until a
+    play carries it out.
+  - The play button's spinner fades in (`b56bd36e`).
+  - The window's minimum size stays within its monitor, and the top bar
+    leaves out what does not fit (`e1170e51`, `175cde5a`). The fork's
+    minimum has a height as well, which the monitor caps too.
+- Less drawing while idle: a notice draws only while it fades (`775aff4b`),
+  and a relative date only when its words change (`4b850f11`).
+- Cards and dragging:
+  - A row of cards scrolls a page with round arrows, or by dragging it, and
+    has no scroll bar (`ff1aa9c0`, `77e48527`). Only the primary button
+    drags here: a held middle button would have scrolled it twice.
+  - Albums can be dragged onto playlists and Liked Songs (`6900e1f4`,
+    `b1b1b12c`). One `getAlbum` answers every song. An album's card is
+    picked up where the other cards still scroll their row.
+  - Several picked songs move together within their playlist (`1339f34e`).
+    Subsonic has no reorder call, so however many move, that is one read
+    and one write; and playlist edits reach the server one at a time, so a
+    second move no longer overwrites the first.
+  - A queue row dropped back on the queue is never queued again
+    (`2f1425a5`).
+  - A middle click scrolls the shelf under the pointer (`b459f1c1`).
+- Covers load ahead in the queue and on the Albums and Artists pages, and
+  not on a metered connection (`215603d2`). Each list asks for at most
+  eight at a time, because the server is the listener's own.
+- Playback:
+  - A device that briefly fails to open again no longer stops the music
+    (`55f25727`). Upstream waits inside its sink; here the engine's loop
+    goes on, so Next and a seek are answered meanwhile.
+  - Previous on a restored playlist's first song starts it again (the
+    restored half of `066fcac0`).
+  - The limiter works out no decibels below its knee (the limiter half of
+    `007160ea`).
+- The window and the platforms:
+  - Opening the skins, MilkDrop or themes folder no longer freezes the
+    window until the file manager quits (`a7f14e9e`).
+  - Quitting in full screen lyrics no longer brings the window back full
+    screen on macOS (`546bc527`), and the MilkDrop window opens on a screen
+    that is connected (`26d6c771`).
+  - MilkDrop's pane draws without AppKit on macOS (`a368402f`).
+  - Icons keep their textures while a hover changes their size
+    (`576a37c8`).
+  - A dropped backend stops its worker (`5b66d965`).
+  - A Japanese title in a skin's marquee is drawn at the bar's own height
+    (`14afc3ed`). Below the playlist's text size it is smoothed, where
+    upstream's hard pixels lose strokes.
+  - From fastframe 0.19.1, ported into the fork's own code: a touchpad glide
+    ends when the pointer moves away (`2f47611`), and Windows' own faces draw
+    Chinese, Japanese and Korean before other fonts (`58348ff`).
+- Builds and dependencies:
+  - The macOS app is built for macOS 11, as its bundle promises
+    (`b5edfc9b`).
+  - The Flatpak is built for ARM too, on Freedesktop 26.08 (`9a77ef84`,
+    `d6035825`), as a matrix of the release's one job.
+  - Crates with security advisories (`13b39c79` and part of `d98097d7`) and
+    the other shared crates (`b480b13f` and the rest of `d98097d7`) move to
+    the versions of upstream's lockfile.
+  - The guide explains the black window on Windows laptops with two GPUs
+    (`fa0eb05d`, `4f879dc4`).
+
+Already true here, or not applicable:
+
+- `85a75bbb`: a song radio already counts the song it starts from.
+- `65345c7f`, `29197813`, and the player half of `066fcac0`: the engine
+  publishes the song Previous goes back to before it opens it, and already
+  restarts the first one.
+- `1213032d`: a playlist arrives whole, so shuffle already starts anywhere
+  in it.
+- `4f4f3534`, `24a3adc7`: Liked Songs and playlists arrive whole, with no
+  pages to scroll past or load in bulk.
+- `6785aed2`: every song a Subsonic server lists can play.
+- fastframe `2d46d1b`: the fork never left mpris-server 0.10 and zbus 5, so
+  its Flatpak kept its media controls on Ubuntu 24.04 and Linux Mint 22.
+- `832e9d79`: the fork has no Objective-C of its own to link.
+- `81edc772`: it gives the Connect device badge the padding of the update
+  badge, which is the only one here.
+- `e7fa7fbf`: the theme buttons already stand clear of the theme menu.
+- `d475b1b2`: the account menu is egui's own popup, which already holds
+  still at a fractional zoom; only the test was taken.
+- `186e7244`: the fork reads no lyrics from a file's tags.
+- `42a5240d`: the card under the notch has been a nonactivating panel whose
+  buttons take the first press since the fork added it.
+- `b99a2320`: the fork's copy menu test already clears what each of its
+  frames loads.
+- `89b34646`: the discography test already scrolls far enough on every
+  platform.
+- `ab78b968`, `7ce25020`: the fork's CI has no Nix job and its docs no Ruby
+  site.
+- `d30baf59`, `cf6c89e9`: comments on code the fork does not have.
+
+Declined:
+
+- The beta channel (`86b26122`): the fork publishes no package repositories.
+  A tag with a suffix stays a GitHub prerelease that the update check never
+  offers.
+- Upstream's package repository and updater (`f6098000`, `336a8ae4`,
+  `bea98b9c`, `0d72fbfb`, and fastframe's updater changes `53ef77e`,
+  `9f6c742`, `be6bf98` and `ac9c664`).
+- Soloist (`7874464e`, `42b32fca`, `cbda6926`, `89c27501`, `a7891baf`,
+  `f3de4821`, `829a5a23`, `3221d14e`, `2cb7094e`, `fa13b712`, `0d44180c`,
+  `0d3d96b4`, `e2a9e287`, `1f93020f`, `32b22684`, `506426f4`, `697b5778`,
+  `3f7f1b40`, `7357d410`, `a152a9c4`, `a039ce9f`, `b46423e9`, `7486418f`).
+- Spotify Connect, Cast and Sonos (`e4a62dbf`, `76c11e25`, `50ed76af`,
+  `25c5d031`, `f70672b7`, `86bd564d`, `1eff74bd`, `04b9ea23`, `6a212003`,
+  `c295ff2c`, `5f6cab57`, `16612cd1`).
+- Spotify's own services: the playback session's reads and the Web API quota
+  (`dd642bb2`, `319fc717`, `66b44992`, `eb61ec4b`, `11751e57`, `02f6e540`,
+  `045fec4d`, `6b0df0fb`), local files (`d9709d3b`, `51e7bb1f`), adders'
+  pictures (`7544a6a0`; Subsonic does not say who added a song), podcasts
+  (`4979239b`, `7b1f1bf4`, and the episode half of `007160ea`), and the audio
+  key and Client ID wording (`1fdb3c4c`, `871a4696`).
+- Skipping songs a playlist already has (`44c5b336`): a button in the
+  duplicate confirmation declined above (`930480d`).
+- jiff 1.0 (`31d7ec3a`): it only renames what the fork calls, and
+  env_logger still brings jiff 0.2, so the build would carry both.
+- The egui and winit fork revisions (`7a1ea408` and the rest of `5ae9c3f0`):
+  text fields that clip tall marks, Ctrl+Alt characters on Windows, a
+  cancelled touch that leaves a button pressed, and the old window frame
+  flashing when full screen ends on Windows. This fork keeps egui and winit
+  from crates.io, so these wait for their releases.
+- Colour emoji (fastframe `d0c83ee`) and fastframe's credit in About
+  (`8ded37c6`).
+- The translation catalogues (`78af8685`, `8ca27e60`, `31646d50`,
+  `9c4f1c05`, `cc078a27`, `c5d1799b`).
+- The website and its download page (`5cfb0302`, `35139df8`, `f2c2d40a`,
+  `12bb71ac`, `507f0043`) and the releases themselves (`89483b62`,
+  `ba128427`, `89a7c12e`, `1ae9b885`).
