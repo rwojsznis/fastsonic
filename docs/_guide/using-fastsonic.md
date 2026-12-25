@@ -44,7 +44,9 @@ sorted or not, and only that row shows as playing until another song does.
 Another playlist that also holds the playing song shows it as an ordinary
 row, since the song is not playing from there.
 Sorting by album keeps each album's songs together in disc and track order,
-and two albums that share a name stay apart.
+and two albums that share a name stay apart. Clicking **Title** past Z–A goes
+on to sort by artist, each artist's songs by album and then title, before the
+list returns to its own order.
 
 When the window narrows, Library, Queue and Lyrics give up width before the
 top bar runs out of room, and return to the widths you chose once it widens.

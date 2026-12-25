@@ -742,12 +742,25 @@ pub struct TableSort {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum SortColumn {
     Title,
+    /// Reached from the Title heading after Title Z–A.
+    Artist,
     Album,
     Added,
     Duration,
     AddedBy,
     /// The list's own order, for playing it reversed from the # heading.
     Index,
+}
+
+impl SortColumn {
+    /// The column whose heading chooses this sort: Title's also leads to
+    /// the artist sort.
+    pub fn heading(self) -> Self {
+        match self {
+            Self::Artist => Self::Title,
+            column => column,
+        }
+    }
 }
 
 /// Playback and action context for a track row.

@@ -2460,7 +2460,7 @@ pub fn table_header(
     let color = palette.secondary;
     let mut clicked = None;
     let mut heading = |ui: &mut Ui, x: f32, text: &str, column: SortColumn| {
-        let active = sort.filter(|sort| sort.column == column);
+        let active = sort.filter(|sort| sort.column.heading() == column);
         let galley =
             ui.painter()
                 .layout_no_wrap(text.to_string(), font.clone(), egui::Color32::PLACEHOLDER);
@@ -2469,7 +2469,9 @@ pub fn table_header(
         let top_left = pos2(x, rect.center().y - size.y / 2.0);
         let head =
             Rect::from_min_size(top_left, size + vec2(arrow_room, 0.0)).expand2(vec2(4.0, 8.0));
-        let response = ui.interact(head, ui.id().with(("table-header", text)), Sense::click());
+        // By its column rather than its text, which changes between Title and
+        // Artist, so a heading worked from the keyboard keeps the focus.
+        let response = ui.interact(head, ui.id().with(("table-header", column)), Sense::click());
         response.widget_info(|| {
             egui::WidgetInfo::labeled(
                 egui::WidgetType::Button,
@@ -2564,7 +2566,13 @@ pub fn table_header(
     if show_cover {
         x += 52.0;
     }
-    heading(ui, x, "TITLE", SortColumn::Title);
+    // The Title heading also stands for the artist sort it leads to.
+    let title = if sort.is_some_and(|sort| sort.column == SortColumn::Artist) {
+        "ARTIST"
+    } else {
+        "TITLE"
+    };
+    heading(ui, x, title, SortColumn::Title);
     let medium = width > 560.0;
     let wide = width > 760.0;
     let album_width = if show_album && medium {
