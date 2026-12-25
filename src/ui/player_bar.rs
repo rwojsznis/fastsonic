@@ -510,8 +510,15 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
     // The words take their own clicks, drags and menu, each as wide as it
     // is drawn; the space around them is the visualizer's, as the rest of
     // the bar's empty space is.
-    let title_response = theme::link(&mut text_ui, &now.title, theme::medium(14.0), palette.text)
-        .interact(drag_sense);
+    // A title with no album to open is plain text, as an artist with no
+    // page is.
+    let title = if now.album_id.is_some() {
+        theme::link
+    } else {
+        theme::text
+    };
+    let title_response =
+        title(&mut text_ui, &now.title, theme::medium(14.0), palette.text).interact(drag_sense);
     if title_response.clicked()
         && let Some(id) = &now.album_id
     {

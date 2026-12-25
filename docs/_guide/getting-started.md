@@ -73,7 +73,8 @@ lyrics time each word, the line fills as it is sung.
 
 In full screen, `Q` toggles the queue and `V` toggles
 [MilkDrop](milkdrop.md) behind the lyrics. Use `N` and `P` to change presets.
-Press `Esc` to leave full screen.
+The song's title opens its album, and an artist's name their page. Press `Esc`
+to leave full screen.
 
 ## Troubleshooting
 

@@ -5,9 +5,10 @@ use std::time::Duration;
 
 use egui::{Align, Color32, Frame, Layout, Margin, Rect, Sense, UiBuilder, pos2, vec2};
 
+use crate::api::models::join_names;
 use crate::app::{App, NowPlaying};
 use crate::lyrics::{Line, Lyrics, Word};
-use crate::model::{Action, Loadable, LyricsPosition};
+use crate::model::{Action, Loadable, LyricsPosition, Page};
 use crate::theme::{self, Icon};
 
 use super::widgets;
@@ -806,22 +807,45 @@ fn big_cover(app: &mut App, ui: &mut egui::Ui, column: Rect, align: Align) {
             .layout(Layout::top_down(align)),
     );
     text.spacing_mut().item_spacing.y = 4.0;
-    text.add(
-        egui::Label::new(
-            egui::RichText::new(&now.title)
-                .font(theme::semibold(22.0))
-                .color(Color32::WHITE),
-        )
-        .truncate(),
-    );
-    text.add(
-        egui::Label::new(
-            egui::RichText::new(&now.subtitle)
-                .font(theme::regular(14.0))
-                .color(Color32::from_gray(225)),
-        )
-        .truncate(),
-    );
+    let artists = (theme::regular(14.0), Color32::from_gray(225));
+    song_links(app, &mut text, &now, artists, align);
+}
+
+/// The playing song's title and artists by its cover, links as in the player
+/// bar: the title opens the album and an artist their page. Without a page to
+/// open they are plain text. `artists` is the names' font and colour, and
+/// `align` how `ui` places its words.
+fn song_links(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    now: &NowPlaying,
+    artists: (egui::FontId, Color32),
+    align: Align,
+) {
+    // Names there is no room for end at the edge.
+    let mut clip = ui.clip_rect();
+    clip.max.x = clip.max.x.min(ui.max_rect().right());
+    ui.set_clip_rect(clip);
+    let title_font = theme::semibold(22.0);
+    if let Some(album) = &now.album_id {
+        if theme::link(ui, &now.title, title_font, Color32::WHITE).clicked() {
+            app.actions.push(Action::Open(Page::Album(album.clone())));
+        }
+    } else {
+        theme::text(ui, &now.title, title_font, Color32::WHITE);
+    }
+    let (font, color) = artists;
+    ui.horizontal_top(|ui| {
+        // egui starts a row at its left edge even where the column centres
+        // its words, so a centred one moves in by half the room it leaves.
+        if align == Align::Center {
+            let names = join_names(now.artists.iter().map(|artist| artist.name.as_str()));
+            let names = ui.painter().layout_no_wrap(names, font.clone(), color);
+            let room = ui.available_width() - names.size().x;
+            ui.add_space((room / 2.0).max(0.0));
+        }
+        widgets::artist_links(ui, app, &now.artists, font, color);
+    });
 }
 
 fn fullscreen_content_width(viewport_width: f32) -> f32 {
@@ -1077,22 +1101,8 @@ fn track_heading(app: &mut App, ui: &mut egui::Ui) {
             let art = now.art_url.is_some() || now.art_small.is_some();
             cover_opens_immersive(app, ui, rect, art);
             ui.vertical(|ui| {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(&now.title)
-                            .font(theme::semibold(22.0))
-                            .color(Color32::WHITE),
-                    )
-                    .truncate(),
-                );
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(&now.subtitle)
-                            .font(theme::regular(13.0))
-                            .color(Color32::from_gray(235)),
-                    )
-                    .truncate(),
-                );
+                let artists = (theme::regular(13.0), Color32::from_gray(235));
+                song_links(app, ui, &now, artists, Align::Min);
             });
         });
     }

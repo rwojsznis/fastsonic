@@ -278,6 +278,13 @@ impl Track {
             .as_ref()
             .and_then(|album| pick_image(&album.images, target))
     }
+
+    /// The album whose page the song can open. A server may name an album
+    /// without saying which it is.
+    pub fn album_id(&self) -> Option<String> {
+        let album = self.album.as_ref()?;
+        (!album.id.is_empty()).then(|| album.id.clone())
+    }
 }
 
 pub fn join_names<'a>(names: impl Iterator<Item = &'a str>) -> String {

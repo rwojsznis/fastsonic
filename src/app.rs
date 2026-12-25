@@ -1444,9 +1444,7 @@ impl App {
                 subtitle: track.artist_names(),
                 artists,
                 album_name: track.album.clone(),
-                album_id: cached
-                    .and_then(|cached| cached.album.as_ref())
-                    .map(|album| album.id.clone()),
+                album_id: cached.and_then(Track::album_id),
                 art_url: track.art_url.clone(),
                 art_small: track
                     .art_small_url
@@ -1518,7 +1516,7 @@ impl App {
                 .as_ref()
                 .map(|album| album.name.clone())
                 .unwrap_or_default(),
-            album_id: track.album.as_ref().map(|album| album.id.clone()),
+            album_id: track.album_id(),
             art_url: track.image(640).map(str::to_string),
             art_small: track.image(64).map(str::to_string),
             duration_ms: track.duration_ms,

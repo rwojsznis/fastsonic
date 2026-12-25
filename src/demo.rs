@@ -1573,7 +1573,7 @@ mod tests {
         }
     }
 
-    /// One frame of the demo at `width`, for the Listening activity tests.
+    /// One frame of the demo at `width`.
     fn listeners_frame(
         ctx: &egui::Context,
         app: &mut App,
@@ -7057,15 +7057,25 @@ mod tests {
     fn full_screen_lyrics_keep_the_cover_centred_until_there_are_words() {
         let (ctx, mut app) = accessible_app("lyrics-cover-states");
         app.lyrics_fullscreen = Some(false);
-        let title = app.now_playing().expect("the demo plays a song").title;
+        let song = app.track_cache.get_mut("trk0").expect("the playing song");
+        song.artists.push(artist_ref(1));
+        let now = app.now_playing().expect("the demo plays a song");
+        let names: Vec<_> = now.artists.iter().map(|artist| &artist.name).collect();
         let draw = |app: &mut App| {
             view_frame(&ctx, app, Vec::new(), crate::ui::lyrics::fullscreen);
             view_frame(&ctx, app, Vec::new(), crate::ui::lyrics::fullscreen)
         };
+        // The artists are a row of links of their own, centred as a whole.
         let centred = |text: &[(String, egui::Rect)]| {
-            text.iter()
-                .filter(|(shown, _)| *shown == title)
-                .any(|(_, rect)| (rect.center().x - 640.0).abs() < 2.0)
+            let middle = |shown: &dyn Fn(&String) -> bool| {
+                let rects = text.iter().filter(|(text, _)| shown(text));
+                let row = rects.fold(egui::Rect::NOTHING, |row, (_, rect)| row | *rect);
+                (row.center().x - 640.0).abs() < 2.0
+            };
+            let title = middle(&|text| *text == now.title);
+            let artists = middle(&|text| names.contains(&text));
+            assert_eq!(title, artists, "the artists stay under the title");
+            title
         };
         for (state, says) in [
             (Loadable::Loading, "Loading…"),
@@ -7087,6 +7097,121 @@ mod tests {
         }
         app.lyrics = Loadable::Loaded(Some(sample_lyrics()));
         assert!(!centred(&draw(&mut app)), "words move the cover aside");
+        app.backend.shutdown();
+    }
+
+    /// The title and artists by the full screen cover are links, as in the
+    /// player bar, with the cover beside the words and in a narrow window's
+    /// heading alike: the title opens the album, each artist their own page,
+    /// and either leaves full screen.
+    #[test]
+    fn the_text_by_the_full_screen_cover_opens_the_album_and_the_artists() {
+        use egui::accesskit::{Action as AccessibleAction, Role};
+        let (ctx, mut app) = accessible_app("lyrics-cover-links");
+        app.backend.set_offline(true);
+        app.lyrics = Loadable::Loaded(Some(sample_lyrics()));
+        let song = app.track_cache.get_mut("trk0").expect("the playing song");
+        song.artists.push(artist_ref(1));
+        let mut pages = vec![(song.name.clone(), Page::Album("alb0".into()))];
+        pages.extend(song.artists.iter().map(|artist| {
+            let id = artist.id.clone().expect("an artist page");
+            (artist.name.clone(), Page::Artist(id))
+        }));
+        for width in [1280.0, 800.0] {
+            for (label, page) in &pages {
+                app.lyrics_fullscreen = Some(false);
+                listeners_frame(&ctx, &mut app, width, vec![]);
+                let tree = listeners_frame(&ctx, &mut app, width, vec![]);
+                // The player bar at the bottom links the same words.
+                let by_the_cover = |node: &egui::accesskit::Node| {
+                    node.role() == Role::Link
+                        && node.label() == Some(label)
+                        && node.bounds().is_some_and(|bounds| bounds.y1 < 700.0)
+                };
+                let links = tree.nodes.iter().filter(|(_, node)| by_the_cover(node));
+                let links: Vec<_> = links.map(|(id, _)| *id).collect();
+                assert_eq!(links.len(), 1, "{label} by the cover at {width}");
+                let click = accessible_action(links[0], AccessibleAction::Click, None);
+                listeners_frame(&ctx, &mut app, width, vec![click]);
+                assert_eq!(app.page(), page, "{label} at {width}");
+                assert!(app.lyrics_fullscreen.is_none(), "{label} leaves the view");
+            }
+        }
+        app.backend.shutdown();
+    }
+
+    /// A song the server names no album or artist pages for has nowhere to
+    /// go, nor has one not looked up yet: its title and artist are plain
+    /// text, by the full screen cover and in the player bar.
+    #[test]
+    fn a_song_with_no_pages_to_open_has_no_links() {
+        use egui::accesskit::Role;
+        let (ctx, mut app) = accessible_app("lyrics-cover-plain");
+        app.backend.set_offline(true);
+        app.lyrics = Loadable::Loaded(Some(sample_lyrics()));
+        app.lyrics_fullscreen = Some(false);
+        let song = app.track_cache.get_mut("trk0").expect("the playing song");
+        song.album.as_mut().expect("its album").id.clear();
+        song.artists[0].id = None;
+        for looked_up in [true, false] {
+            if !looked_up {
+                app.track_cache.remove("trk0");
+            }
+            accessible_frame(&ctx, &mut app, vec![]);
+            let tree = accessible_frame(&ctx, &mut app, vec![]);
+            for text in ["Rosewood", "Bonobo"] {
+                let shown = |role| {
+                    let nodes = tree.nodes.iter().filter(|(_, node)| node.role() == role);
+                    nodes
+                        .filter(|(_, node)| [node.label(), node.value()].contains(&Some(text)))
+                        .count()
+                };
+                assert_eq!(shown(Role::Link), 0, "{text} (looked up: {looked_up})");
+                assert_eq!(shown(Role::Label), 2, "{text} by the cover and in the bar");
+            }
+        }
+        app.backend.shutdown();
+    }
+
+    /// More artists than there is room for end where their column does, and
+    /// do not run on towards the words or past a narrow window's heading.
+    #[test]
+    fn a_long_row_of_artists_ends_at_the_edge_of_its_column() {
+        let (ctx, mut app) = accessible_app("lyrics-cover-many-artists");
+        app.backend.set_offline(true);
+        app.lyrics = Loadable::Loaded(Some(sample_lyrics()));
+        app.lyrics_fullscreen = Some(false);
+        let song = app.track_cache.get_mut("trk0").expect("the playing song");
+        song.artists = (0..40).map(|_| artist_ref(0)).collect();
+        for (width, edge) in [(1280.0, 513.0), (800.0, 688.0)] {
+            let mut shown = Vec::new();
+            for _ in 0..2 {
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 800.0));
+                let input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                };
+                let view = |ui: &mut egui::Ui| crate::ui::lyrics::fullscreen(&mut app, ui);
+                let mut output = ctx.run_ui(input, view);
+                output.textures_delta.clear();
+                shown = output
+                    .shapes
+                    .iter()
+                    .filter_map(|clipped| match &clipped.shape {
+                        egui::Shape::Text(text) if text.galley.job.text == "Bonobo" => {
+                            let rect = text.galley.rect.translate(text.pos.to_vec2());
+                            Some(rect.intersect(clipped.clip_rect))
+                        }
+                        _ => None,
+                    })
+                    .filter(|visible| visible.is_positive())
+                    .collect();
+            }
+            assert!(shown.len() > 3, "a row of names at {width}: {shown:?}");
+            let end = shown.iter().map(|rect| rect.right()).fold(0.0, f32::max);
+            assert!(end <= edge + 0.5, "{end} is past {edge} at {width}");
+            assert!(end > edge - 60.0, "the row uses the room there is: {end}");
+        }
         app.backend.shutdown();
     }
 
