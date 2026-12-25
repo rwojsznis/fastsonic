@@ -880,6 +880,16 @@ pub struct PlayingFrom {
     pub page: Page,
 }
 
+/// What part of a track's lyrics the view last positioned itself for, so it
+/// scrolls only when playback moves on or following is reset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LyricsPosition {
+    /// Timed lyrics: the active line index, or `None` before the first line.
+    Line(Option<usize>),
+    /// Untimed lyrics: the playback position and track length last followed.
+    Clock { position_ms: u32, duration_ms: u32 },
+}
+
 /// Actions emitted while drawing and applied afterward to avoid borrow conflicts.
 #[derive(Clone, Debug)]
 pub enum Action {
@@ -1064,7 +1074,7 @@ pub enum Action {
     /// right panel.
     ToggleListenersPanel,
     SetLyricsFullscreen(bool),
-    LyricsLineShown(Option<usize>),
+    LyricsLineShown(LyricsPosition),
     FollowLyrics,
     PauseLyricsFollow,
     RetryLyrics,

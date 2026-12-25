@@ -403,10 +403,10 @@ pub struct App {
     /// Whether the panel follows the current line. Manual scrolling disables
     /// it until Follow is used or the track changes.
     pub lyrics_following: bool,
-    /// The line the panel last positioned itself for (`Some(None)` before
-    /// the first line), so it moves once per change; `None` until it has
-    /// positioned itself at all for this track.
-    pub lyrics_line_shown: Option<Option<usize>>,
+    /// The lyric line or untimed playback position the view last positioned
+    /// itself for, so it moves once per change; `None` until it has positioned
+    /// itself at all for this track.
+    pub lyrics_line_shown: Option<LyricsPosition>,
     pub toasts: Vec<Toast>,
     pub actions: Vec<Action>,
     volume_before_mute: Option<u8>,
@@ -6238,6 +6238,7 @@ impl App {
                     self.show_queue_panel = false;
                     self.show_listeners_panel = false;
                     self.lyrics_following = true;
+                    self.lyrics_line_shown = None;
                     self.request_lyrics();
                 }
             }
@@ -6279,9 +6280,9 @@ impl App {
                     self.leave_lyrics_fullscreen(ctx);
                 }
             }
-            Action::LyricsLineShown(line) => {
+            Action::LyricsLineShown(position) => {
                 if self.lyrics_fullscreen.is_some() {
-                    self.lyrics_line_shown = Some(line);
+                    self.lyrics_line_shown = Some(position);
                 }
             }
             Action::FollowLyrics => {
@@ -14132,6 +14133,149 @@ mod tests {
         app.toast_error("Couldn't skip: the server is not answering.");
         assert_eq!(app.toasts.len(), 3);
         app.backend.shutdown();
+    }
+
+    /// A signed-in app paused on a 200 second song with these lyrics, shown
+    /// in the side panel or in full screen. Nothing reaches a server or
+    /// comes from the engine, so the song stands where a test puts it.
+    fn app_showing_lyrics(
+        lines: Vec<crate::lyrics::Line>,
+        synced: bool,
+        fullscreen: bool,
+    ) -> (egui::Context, App) {
+        let mut app = headless_app();
+        app.offline = true;
+        app.backend.set_offline(true);
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        app.auth = AuthStatus::Connected {
+            username: "alice".into(),
+        };
+        app.user = Some(User {
+            id: "alice".into(),
+            ..Default::default()
+        });
+        app.settings.sidebar_visible = false;
+        app.history = vec![Page::Search];
+        app.history_index = 0;
+        app.local.track = Some(crate::engine::LocalTrack {
+            uri: "sonic:track:words".into(),
+            title: "Words".into(),
+            duration_ms: 200_000,
+            ..Default::default()
+        });
+        app.local.playback = Playback::Paused;
+        app.show_lyrics_panel = !fullscreen;
+        app.lyrics_fullscreen = fullscreen.then_some(false);
+        app.lyrics_uri = Some("sonic:track:words".into());
+        app.lyrics = Loadable::Loaded(Some(crate::lyrics::Lyrics {
+            lines,
+            synced,
+            instrumental: false,
+        }));
+        (ctx, app)
+    }
+
+    /// Draws that app 200 ms after its last frame, and answers how soon it
+    /// wants to be drawn again: `Duration::MAX` when nothing moves.
+    fn lyrics_frame(ctx: &egui::Context, app: &mut App) -> Duration {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            time: Some(ctx.input(|input| input.time) + 0.2),
+            ..Default::default()
+        };
+        let viewport = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+        viewport.fullscreen = Some(app.lyrics_fullscreen.is_some());
+        let mut output = ctx.run_ui(input, |ui| app.frame_ui(ui));
+        output.textures_delta.clear();
+        output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    }
+
+    /// The same once the lyrics are in place and their scroll has ended.
+    fn settled_lyrics_frame(ctx: &egui::Context, app: &mut App) -> Duration {
+        for _ in 0..9 {
+            lyrics_frame(ctx, app);
+        }
+        lyrics_frame(ctx, app)
+    }
+
+    /// Untimed lyrics while paused stop asking for repaints once they are
+    /// in place, in the side panel and in full screen, at the start and the
+    /// end of a song too, and when they are short enough to fit in view. A
+    /// seek moves them once, and then they rest again.
+    #[test]
+    fn paused_untimed_lyrics_do_not_repaint_continuously() {
+        for fullscreen in [false, true] {
+            for (count, position_ms) in
+                [(80, 0), (80, 100_000), (80, 200_000), (5, 0), (5, 200_000)]
+            {
+                let what = format!("fullscreen={fullscreen}, {count} lines, {position_ms} ms");
+                let lines = (0..count)
+                    .map(|i| crate::lyrics::Line {
+                        at_ms: None,
+                        text: format!("Untimed lyric line {i}"),
+                    })
+                    .collect();
+                let (ctx, mut app) = app_showing_lyrics(lines, false, fullscreen);
+                app.local.position_ms = position_ms;
+                assert_eq!(
+                    settled_lyrics_frame(&ctx, &mut app),
+                    Duration::MAX,
+                    "still repainting ({what})"
+                );
+                assert_eq!(
+                    app.lyrics_line_shown,
+                    Some(LyricsPosition::Clock {
+                        position_ms,
+                        duration_ms: 200_000,
+                    }),
+                    "the lyrics are drawn and placed ({what})"
+                );
+
+                app.local.position_ms = 120_000;
+                let scrolls = lyrics_frame(&ctx, &mut app) == Duration::ZERO;
+                assert_eq!(scrolls, count == 80, "a seek ({what})");
+                assert_eq!(
+                    settled_lyrics_frame(&ctx, &mut app),
+                    Duration::MAX,
+                    "still repainting after a seek ({what})"
+                );
+                app.backend.shutdown();
+            }
+        }
+    }
+
+    /// Timed lyrics while paused rest too: before the first line, on one in
+    /// the middle and on one near the end.
+    #[test]
+    fn paused_timed_lyrics_do_not_repaint_continuously() {
+        for fullscreen in [false, true] {
+            for (position_ms, line) in [(0, None), (50_000, Some(19)), (195_000, Some(77))] {
+                let what = format!("fullscreen={fullscreen}, {position_ms} ms");
+                let lines = (1..=80)
+                    .map(|i| crate::lyrics::Line {
+                        at_ms: Some(i * 2_500),
+                        text: format!("Timed lyric line {i}"),
+                    })
+                    .collect();
+                let (ctx, mut app) = app_showing_lyrics(lines, true, fullscreen);
+                app.local.position_ms = position_ms;
+                assert_eq!(
+                    settled_lyrics_frame(&ctx, &mut app),
+                    Duration::MAX,
+                    "still repainting ({what})"
+                );
+                assert_eq!(
+                    app.lyrics_line_shown,
+                    Some(LyricsPosition::Line(line)),
+                    "the lyrics are drawn and placed ({what})"
+                );
+                app.backend.shutdown();
+            }
+        }
     }
 
     fn headless_app() -> App {
