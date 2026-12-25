@@ -2679,7 +2679,33 @@ pub fn card(
     }
 }
 
+/// The size of the round arrows over a shelf's edges.
+const SHELF_ARROW: f32 = 32.0;
+/// How far inside the shelf's edge an arrow sits.
+const SHELF_ARROW_INSET: f32 = 8.0;
+
+/// Whether the widget with the keyboard's focus shows inside `area` of `ui`.
+fn keyboard_within(ui: &Ui, area: Rect) -> bool {
+    // Reading a widget's response while the pointer presses elsewhere takes
+    // the focus from it, even when it was given in this same frame.
+    if ui.input(|input| input.pointer.any_pressed() || input.pointer.any_click()) {
+        return false;
+    }
+    ui.memory(|memory| memory.focused())
+        .and_then(|id| ui.ctx().read_response(id))
+        .is_some_and(|focused| {
+            let shown = focused.interact_rect.intersect(area);
+            focused.layer_id == ui.layer_id() && shown.is_positive()
+        })
+}
+
 /// A horizontal shelf of cards with a title.
+///
+/// It draws no scroll bar: while the pointer is over the cards, or the
+/// keyboard is in them, a round arrow over each edge with more beyond it
+/// glides the shelf a page that way. The cards also scroll when dragged, as
+/// on a touch screen, and with a sideways wheel, a trackpad, or Shift and
+/// the wheel.
 pub fn shelf(
     ui: &mut Ui,
     palette: &Palette,
@@ -2690,17 +2716,104 @@ pub fn shelf(
     ui.add_space(8.0);
     theme::section_title(ui, palette, title);
     ui.add_space(4.0);
-    crate::autoscroll::show(
+    let shelf_id = ui.make_persistent_id(("shelf", id));
+    let page_key = shelf_id.with("page");
+    let paged = ui.data_mut(|data| data.remove_temp::<f32>(page_key));
+    // egui drags with any button, but the middle one is autoscroll's on
+    // Windows and Linux, and the secondary one opens a card's menu. The frame
+    // a button comes up in counts too: egui takes a flick from it.
+    let other_button = ui.input(|input| {
+        let pointer = &input.pointer;
+        (pointer.any_down() || pointer.any_released())
+            && !(pointer.primary_down() || pointer.primary_released())
+    });
+    let shelf = crate::autoscroll::show(
         ui,
-        egui::ScrollArea::horizontal().id_salt(id),
+        egui::ScrollArea::horizontal()
+            .id_salt(id)
+            .auto_shrink([false, true])
+            .scroll_source(egui::scroll_area::ScrollSource {
+                drag: if other_button {
+                    egui::scroll_area::DragScroll::Never
+                } else {
+                    egui::scroll_area::DragScroll::Always
+                },
+                ..Default::default()
+            })
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden),
         egui::Vec2b::new(true, false),
         |ui| {
+            // An arrow's page glides like a jump within a list, in this
+            // shelf alone.
+            if let Some(delta) = paged {
+                ui.scroll_with_delta(vec2(-delta, 0.0));
+            }
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = CARD_GAP / 2.0;
                 add_contents(ui);
             });
         },
     );
+    // The room left on the page may be more than a card needs, or next to
+    // nothing at its foot; the arrows go by the cards themselves.
+    let mut view = shelf.inner_rect;
+    view.max.y = view.top() + shelf.content_size.y;
+    let end = shelf.content_size.x - view.width();
+    if end > 1.0 && (ui.rect_contains_pointer(view) || keyboard_within(ui, view)) {
+        let offset = shelf.state.offset.x;
+        let reach = SHELF_ARROW_INSET + SHELF_ARROW / 2.0;
+        let arrows = [
+            (
+                Icon::ChevronLeft,
+                "Scroll left",
+                offset > 1.0,
+                view.left() + reach,
+                -view.width(),
+            ),
+            (
+                Icon::ChevronRight,
+                "Scroll right",
+                offset < end - 1.0,
+                view.right() - reach,
+                view.width(),
+            ),
+        ];
+        for (icon, label, more, x, delta) in arrows {
+            if !more {
+                continue;
+            }
+            let rect = Rect::from_center_size(pos2(x, view.center().y), Vec2::splat(SHELF_ARROW));
+            let shadow = egui::epaint::Shadow {
+                offset: [0, 2],
+                blur: 8,
+                spread: 0,
+                color: palette.shadow,
+            };
+            let round = CornerRadius::same((SHELF_ARROW / 2.0) as u8);
+            ui.painter().add(shadow.as_shape(rect, round));
+            // Its own id keeps a press on one arrow when the other goes.
+            let mut child = ui.new_child(
+                UiBuilder::new()
+                    .id(shelf_id.with(label))
+                    .max_rect(rect)
+                    .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
+            );
+            if theme::circle_button(
+                &mut child,
+                icon,
+                SHELF_ARROW,
+                palette.overlay,
+                palette.surface_active,
+                palette.text,
+                label,
+            )
+            .clicked()
+            {
+                ui.data_mut(|data| data.insert_temp(page_key, delta));
+                ui.request_repaint();
+            }
+        }
+    }
     ui.add_space(12.0);
 }
 

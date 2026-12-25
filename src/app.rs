@@ -9391,6 +9391,285 @@ mod tests {
         assert_eq!(page_offset, 0.0, "the enclosing page must stay put");
     }
 
+    /// A shelf of twelve real cards on a 600 by 400 point page, drawn a frame
+    /// at a time.
+    struct ShelfPage {
+        app: App,
+        ctx: egui::Context,
+        frame: u32,
+        /// Blank page above the shelf.
+        above: f32,
+        /// All of the cards, on screen or off.
+        cards: egui::Rect,
+        /// The part of the page the shelf spans, from edge to edge.
+        width: egui::Rangef,
+        page_offset: f32,
+        /// The arrows drawn, left to right, by the names a screen reader
+        /// gives them.
+        arrows: Vec<(String, egui::Rect)>,
+        /// How many times a card was clicked.
+        clicks: usize,
+    }
+
+    impl ShelfPage {
+        fn new(above: f32) -> Self {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            theme::install(&ctx);
+            let mut page = Self {
+                app: headless_app(),
+                ctx,
+                frame: 0,
+                above,
+                cards: egui::Rect::NOTHING,
+                width: egui::Rangef::NOTHING,
+                page_offset: 0.0,
+                arrows: Vec::new(),
+                clicks: 0,
+            };
+            page.draw(vec![]);
+            page
+        }
+
+        fn draw(&mut self, events: Vec<egui::Event>) {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 400.0),
+                )),
+                time: Some(f64::from(self.frame) / 60.0),
+                events,
+                ..Default::default()
+            };
+            self.frame += 1;
+            self.cards = egui::Rect::NOTHING;
+            let mut output = self.ctx.clone().run_ui(input, |ui| {
+                self.app.lock_scroll_axis(ui.ctx());
+                let page = egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.add_space(self.above);
+                    self.width = ui.available_rect_before_wrap().x_range();
+                    let palette = self.app.palette;
+                    crate::ui::widgets::shelf(ui, &palette, "test-shelf", "Shelf", |ui| {
+                        for index in 0..12 {
+                            let card = crate::ui::widgets::card(
+                                ui,
+                                &mut self.app,
+                                None,
+                                &format!("Card {index}"),
+                                "Subtitle",
+                                crate::ui::widgets::CardCover::default(),
+                            );
+                            self.cards |= card.response.rect;
+                            self.clicks += usize::from(card.clicked);
+                        }
+                    });
+                    let _ = ui.button("Below the shelf");
+                    ui.allocate_space(egui::vec2(100.0, 1200.0));
+                });
+                self.page_offset = page.state.offset.y;
+            });
+            output.textures_delta.clear();
+            let tree = output.platform_output.accesskit_update.unwrap();
+            self.arrows = tree
+                .nodes
+                .iter()
+                .filter_map(|(_, node)| {
+                    let label = node.label()?;
+                    let bounds = node.bounds()?;
+                    label.starts_with("Scroll ").then(|| {
+                        let rect = egui::Rect::from_min_max(
+                            egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
+                            egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
+                        );
+                        (label.to_string(), rect)
+                    })
+                })
+                .collect();
+            self.arrows
+                .sort_by(|(_, a), (_, b)| a.left().total_cmp(&b.left()));
+        }
+
+        /// Draws `events`, then until whatever they started has settled, and
+        /// says which arrows are left.
+        fn settle(&mut self, events: Vec<egui::Event>) -> Vec<&str> {
+            self.draw(events);
+            for _ in 0..90 {
+                self.draw(vec![]);
+            }
+            self.arrows.iter().map(|(name, _)| name.as_str()).collect()
+        }
+
+        /// Presses `button` at `from` and lets go at `to`, a step at a time.
+        fn drag(&mut self, button: egui::PointerButton, from: egui::Pos2, to: egui::Pos2) {
+            let press = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.draw(vec![egui::Event::PointerMoved(from)]);
+            self.draw(vec![press(from, true)]);
+            for step in 1..=10 {
+                let at = from.lerp(to, step as f32 / 10.0);
+                self.draw(vec![egui::Event::PointerMoved(at)]);
+            }
+            self.draw(vec![press(to, false)]);
+        }
+
+        /// The middle of the first card.
+        fn first_card(&self) -> egui::Pos2 {
+            self.cards.left_center() + egui::vec2(crate::ui::widgets::CARD_WIDTH / 2.0, 0.0)
+        }
+    }
+
+    /// A shelf partly below the window still centres its arrow on the whole
+    /// card.
+    #[test]
+    fn a_shelf_at_the_bottom_keeps_its_arrow_centred_on_the_row() {
+        let mut page = ShelfPage::new(200.0);
+        assert!(page.cards.bottom() > 400.0 && page.cards.center().y < 400.0);
+        let over = egui::pos2(300.0, 350.0);
+        assert_eq!(
+            page.settle(vec![egui::Event::PointerMoved(over)]),
+            ["Scroll right"]
+        );
+        let arrow = page.arrows[0].1;
+        assert!(
+            (arrow.center().y - page.cards.center().y).abs() < 1.0,
+            "{arrow} against the cards at {}",
+            page.cards
+        );
+    }
+
+    /// At rest nothing covers a shelf's cards. The arrows come while the
+    /// pointer is over the row or the keyboard is in it, only over an edge
+    /// with more beyond it, and a trackpad scrolls the shelf all the same.
+    #[test]
+    fn a_shelfs_arrows_show_only_for_the_pointer_or_the_keyboard() {
+        let mut page = ShelfPage::new(0.0);
+        let start = page.cards;
+        let none: [&str; 0] = [];
+        assert_eq!(page.settle(vec![]), none, "nothing covers a shelf at rest");
+        let over = egui::Event::PointerMoved(page.first_card());
+        assert_eq!(page.settle(vec![over]), ["Scroll right"], "pointer over it");
+        let away = egui::Event::PointerMoved(egui::pos2(300.0, 390.0));
+        assert_eq!(page.settle(vec![away]), none, "pointer below it");
+
+        let tab = egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(page.settle(vec![tab]), ["Scroll right"], "keyboard in it");
+        page.ctx.memory_mut(|memory| {
+            let focused = memory.focused().expect("a card has the keyboard");
+            memory.surrender_focus(focused);
+        });
+        assert_eq!(page.settle(vec![]), none, "keyboard gone");
+
+        let swipe = |at: egui::Pos2, x: f32| {
+            vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(x, 0.0),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        let over = page.first_card();
+        assert_eq!(
+            page.settle(swipe(over, -300.0)),
+            ["Scroll left", "Scroll right"],
+            "more both ways"
+        );
+        assert!(
+            page.cards.left() < start.left() - 200.0,
+            "a swipe scrolls it"
+        );
+        assert_eq!(
+            page.settle(swipe(over, -3000.0)),
+            ["Scroll left"],
+            "at its end"
+        );
+        assert_eq!(page.page_offset, 0.0, "the page must stay put");
+    }
+
+    /// An arrow glides the shelf a page that way, and back.
+    #[test]
+    fn a_shelf_pages_with_the_arrows_over_its_edges() {
+        let mut page = ShelfPage::new(0.0);
+        let start = page.cards.left();
+        let span = page.width.span();
+        let mut click = |name: &str| {
+            let over = page.first_card().y;
+            let over = egui::pos2(page.width.center(), over);
+            page.settle(vec![egui::Event::PointerMoved(over)]);
+            let (_, arrow) = page
+                .arrows
+                .iter()
+                .find(|(shown, _)| shown == name)
+                .unwrap_or_else(|| panic!("no {name:?} among {:?}", page.arrows))
+                .clone();
+            let at = arrow.center();
+            page.drag(egui::PointerButton::Primary, at, at);
+            let gliding = page.cards.left();
+            page.settle(vec![]);
+            (gliding, page.cards.left())
+        };
+
+        let (gliding, paged) = click("Scroll right");
+        assert_eq!(gliding, start, "it glides rather than jumps");
+        assert!(
+            (start - paged - span).abs() < 2.0,
+            "a page on: moved {} of {span}",
+            start - paged
+        );
+        let (_, back) = click("Scroll left");
+        assert!(
+            (back - start).abs() < 2.0,
+            "a page back: {back} against {start}"
+        );
+    }
+
+    /// Dragging a card scrolls its shelf, as on a touch screen, and leaves
+    /// the page where it was. It opens nothing; a click still does.
+    #[test]
+    fn a_shelf_scrolls_when_its_cards_are_dragged() {
+        let mut page = ShelfPage::new(0.0);
+        let start = page.cards.left();
+        let from = egui::pos2(page.width.center(), page.first_card().y);
+        let to = from - egui::vec2(200.0, 40.0);
+        page.drag(egui::PointerButton::Primary, from, to);
+        assert!(
+            start - page.cards.left() > 150.0,
+            "dragging the cards must scroll the shelf: moved {}",
+            start - page.cards.left()
+        );
+        assert_eq!(page.page_offset, 0.0, "the page must stay put");
+        assert_eq!(page.clicks, 0, "a drag opens nothing");
+        page.settle(vec![]);
+        page.drag(egui::PointerButton::Primary, from, from);
+        assert_eq!(page.clicks, 1, "a click still opens the card");
+    }
+
+    /// The middle button scrolls lists by itself on Windows and Linux, and
+    /// the secondary one opens a card's menu; neither drags a shelf.
+    #[test]
+    fn only_the_primary_button_drags_a_shelf() {
+        for button in [egui::PointerButton::Middle, egui::PointerButton::Secondary] {
+            let mut page = ShelfPage::new(0.0);
+            let start = page.cards.left();
+            let from = egui::pos2(page.width.center(), page.first_card().y);
+            page.drag(button, from, from - egui::vec2(200.0, 0.0));
+            page.settle(vec![]);
+            assert_eq!(page.cards.left(), start, "{button:?}");
+        }
+    }
+
     /// A window scrolls as far per wheel notch as Chrome does on its
     /// platform, not egui's 40 points a line everywhere.
     #[test]

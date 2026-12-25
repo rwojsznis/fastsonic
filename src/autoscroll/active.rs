@@ -310,7 +310,7 @@ fn claimed(ctx: &Context, frame: &Observations, layer: LayerId, position: Pos2) 
                 && (egui::text_edit::TextEditState::load(ctx, hit.id).is_some()
                     || (hit.sense.senses_drag()
                         && !frame.rows.contains(&hit.id)
-                        // A touch screen lets the area itself drag to scroll.
+                        // A shelf, or any area on a touch screen, drags to scroll.
                         && !frame.areas.iter().any(|area| hit.id == area.id.with("area"))))
         })
 }

@@ -503,6 +503,70 @@ fn middle_clicking_a_lower_horizontal_shelf_scrolls_that_shelf_not_the_first_ove
     }
 }
 
+/// The primary button drags a shelf's cards along with the pointer. A held
+/// middle button must not do that as well: the shelf moves by autoscroll
+/// alone, and stays where it is once the button comes up.
+#[test]
+fn holding_the_middle_button_over_a_shelf_of_cards_only_autoscrolls_it() {
+    let ctx = Context::default();
+    crate::theme::install(&ctx);
+    let mut controller = Autoscroll::default();
+    let mut frame = 0;
+    let mut render = |events| {
+        frame += 1;
+        let mut card = Rect::NOTHING;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(500.0, 340.0))),
+                events,
+                time: Some(frame as f64 / 60.0),
+                ..Default::default()
+            },
+            |ui| {
+                controller.begin(&ctx, true);
+                let palette = crate::theme::Palette::dark();
+                crate::ui::widgets::shelf(ui, &palette, "shelf", "Shelf", |ui| {
+                    for index in 0..40 {
+                        let response = ui
+                            .add_sized([160.0, 200.0], egui::Button::new(format!("Album {index}")));
+                        row(ui, &response);
+                        if index == 0 {
+                            card = response.rect;
+                        }
+                    }
+                });
+                controller.finish(&ctx, true);
+            },
+        );
+        output.textures_delta.clear();
+        card
+    };
+    render(vec![]);
+    let anchor = render(vec![]).center();
+    let mut left = render(vec![
+        egui::Event::PointerMoved(anchor),
+        button(anchor, egui::PointerButton::Middle, true),
+    ])
+    .left();
+    let start = left;
+    let mut pointer = anchor;
+    for _ in 0..12 {
+        pointer.x += 10.0;
+        let now = render(vec![egui::Event::PointerMoved(pointer)]).left();
+        assert!(
+            now <= left,
+            "the shelf followed the pointer: {left} to {now}"
+        );
+        left = now;
+    }
+    assert!(left < start, "the shelf autoscrolls");
+    render(vec![button(pointer, egui::PointerButton::Middle, false)]);
+    let stopped = render(vec![]).left();
+    for _ in 0..30 {
+        assert_eq!(render(vec![]).left(), stopped, "the shelf coasted on");
+    }
+}
+
 #[test]
 fn the_skinned_playlist_accumulates_fractional_motion_and_returns_whole_row_updates() {
     let ctx = Context::default();

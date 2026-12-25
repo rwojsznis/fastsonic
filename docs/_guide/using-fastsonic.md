@@ -13,6 +13,11 @@ its page, and its play button starts it again. Liked Songs and the first
 playlists in your Library fill the rest, and stand in before anything has
 been played.
 
+Point at a row of cards on Home, in Search or on an artist's page, or move
+into it with `Tab`, for a round arrow at each edge with more cards beyond it.
+A click moves the row a page. You can also drag the cards sideways, swipe on
+a trackpad, or hold `Shift` and turn the wheel.
+
 Search covers the songs, albums, artists, and playlists indexed by your
 server. All shows up to 50 of each; choose Songs, Artists, Albums or
 Playlists to see more of that kind as you scroll.
