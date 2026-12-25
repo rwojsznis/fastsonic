@@ -486,18 +486,19 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 }
                 if theme::icon_button(
                     ui,
-                    Icon::Shrink,
+                    Icon::Users,
                     ICON_BUTTON_ICON,
-                    palette.secondary,
+                    if app.show_listeners_panel {
+                        palette.accent
+                    } else {
+                        palette.secondary
+                    },
                     palette.text,
-                    super::keys::platform_shortcut(
-                        "Mini player (Ctrl+M)",
-                        "Mini player (Cmd+Shift+M)",
-                    ),
+                    super::listeners::TITLE,
                 )
                 .clicked()
                 {
-                    app.actions.push(Action::ToggleWinampWindow);
+                    app.actions.push(Action::ToggleListenersPanel);
                 }
                 // A quiet spinner once the app has been talking to the server for a
                 // while, long enough that fast requests never flash it.

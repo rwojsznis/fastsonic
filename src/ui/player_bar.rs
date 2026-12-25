@@ -932,10 +932,15 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
 /// its button, the queue and lyrics buttons, and the gaps.
 const EXTRAS_WIDTH: f32 = 92.0 + 3.0 * (18.0 + theme::ICON_BUTTON_PAD) + 3.0 * 6.0 + 4.0;
 
-/// Whether the full screen button has room beside the rest, keeping clear of
-/// the transport, with `room` points to the right of it.
-fn full_screen_button_fits(room: f32) -> bool {
-    room >= EXTRAS_WIDTH + 18.0 + theme::ICON_BUTTON_PAD + 6.0 + TRANSPORT_GAP
+/// How many of the two window buttons, full screen first and then the mini
+/// player, have room beside the rest, keeping clear of the transport, with
+/// `room` points to the right of it.
+fn window_buttons_that_fit(room: f32) -> usize {
+    let spare = room - EXTRAS_WIDTH - TRANSPORT_GAP;
+    let button = 18.0 + theme::ICON_BUTTON_PAD + 6.0;
+    (0..2)
+        .take_while(|fitted| spare >= button * (fitted + 1) as f32)
+        .count()
 }
 
 /// The controls at the bar's right end.
@@ -949,10 +954,11 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
         Some(fraction) => (fraction * 100.0).round() as u8,
         None => volume,
     };
-    // The bar's last control, right of the volume. It gives way before
-    // anything else, once Listening activity has; **F** stays.
+    // The bar's last controls, right of the volume. They give way before
+    // anything else, the mini player first; their shortcuts stay.
     let room = ui.max_rect().right() - transport_right;
-    if full_screen_button_fits(room) {
+    let window_buttons = window_buttons_that_fit(room);
+    if window_buttons > 0 {
         let inside = app.lyrics_fullscreen.is_some();
         let (icon, tip) = if inside {
             (Icon::Shrink, "Leave full screen (Esc)")
@@ -962,6 +968,19 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
         if theme::icon_button(ui, icon, 18.0, palette.secondary, palette.text, tip).clicked() {
             app.actions.push(Action::SetLyricsFullscreen(!inside));
         }
+    }
+    if window_buttons > 1
+        && theme::icon_button(
+            ui,
+            Icon::PictureInPicture,
+            18.0,
+            palette.secondary,
+            palette.text,
+            super::keys::platform_shortcut("Mini player (Ctrl+M)", "Mini player (Cmd+Shift+M)"),
+        )
+        .clicked()
+    {
+        app.actions.push(Action::ToggleWinampWindow);
     }
     match thin_slider(
         ui,
@@ -1045,31 +1064,6 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
     .clicked()
     {
         app.actions.push(Action::ToggleLyricsPanel);
-    }
-    listeners_button(app, ui, transport_right);
-}
-
-/// Listening activity, the first button to go in a narrow window, so it
-/// never crowds the transport.
-fn listeners_button(app: &mut App, ui: &mut egui::Ui, transport_right: f32) {
-    let palette = app.palette;
-    let left = ui.min_rect().left() - ui.spacing().item_spacing.x - (18.0 + theme::ICON_BUTTON_PAD);
-    if left - transport_right >= TRANSPORT_GAP
-        && theme::icon_button(
-            ui,
-            Icon::Users,
-            18.0,
-            if app.show_listeners_panel {
-                palette.accent
-            } else {
-                palette.secondary
-            },
-            palette.text,
-            crate::ui::listeners::TITLE,
-        )
-        .clicked()
-    {
-        app.actions.push(Action::ToggleListenersPanel);
     }
 }
 
@@ -1278,11 +1272,12 @@ mod player_bar_tint_tests {
         assert_eq!(vis_colours(None, accent, true).len(), 2);
     }
 
-    /// A window too narrow for it loses the button, not the volume.
+    /// A window too narrow for them loses the buttons, not the volume.
     #[test]
-    fn the_full_screen_button_goes_when_the_bar_is_tight() {
-        assert!(full_screen_button_fits(320.0));
-        assert!(!full_screen_button_fits(200.0));
+    fn the_window_buttons_go_one_at_a_time_when_the_bar_is_tight() {
+        assert_eq!(window_buttons_that_fit(400.0), 2);
+        assert_eq!(window_buttons_that_fit(270.0), 1);
+        assert_eq!(window_buttons_that_fit(200.0), 0);
     }
 
     /// The format's tooltip lists what is known and leaves out the rest.

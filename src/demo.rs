@@ -1610,44 +1610,69 @@ mod tests {
         })
     }
 
-    /// The Listening activity button sits in the player bar beside Lyrics,
-    /// and gives way in a narrow window before it crowds Repeat.
+    /// The mini player and full screen buttons end the player bar, and give
+    /// way in that order in a narrow window before the bar crowds Repeat.
+    /// Listening activity sits in the top bar, however narrow the window.
     #[test]
-    fn the_listening_activity_button_never_crowds_the_transport() {
-        let (ctx, mut app) = accessible_app("listeners-button-room");
-        let mut shown_at = None;
-        let mut button_at = None;
+    fn the_window_buttons_never_crowd_the_transport() {
+        use egui::accesskit::{Action as AccessibleAction, Role};
+        let (ctx, mut app) = accessible_app("window-buttons-room");
+        let mut mini_from = None;
+        let mut full_from = None;
         for width in (760..=1600).step_by(8) {
             let width = width as f32;
             listeners_frame(&ctx, &mut app, width, vec![]);
             let tree = listeners_frame(&ctx, &mut app, width, vec![]);
             let repeat = button_bounds(&tree, "Repeat").expect("Repeat");
             let lyrics = button_bounds(&tree, "Lyrics").expect("Lyrics");
+            let full = button_bounds(&tree, "Full screen lyrics");
             // The full screen button is the last on the right, keeps clear
-            // of Repeat, and outlasts Listening activity as it narrows.
-            if let Some(full) = button_bounds(&tree, "Full screen lyrics") {
-                button_at.get_or_insert(width);
+            // of Repeat, and outlasts the mini player's as it narrows.
+            if let Some(full) = full {
+                full_from.get_or_insert(width);
                 assert!(full.x1 <= f64::from(width), "inside the bar at {width}");
                 assert!(lyrics.x1 < full.x0, "right of the rest at {width}");
                 assert!(lyrics.x0 - repeat.x1 >= 10.0, "clear of Repeat at {width}");
             } else {
-                assert!(button_at.is_none(), "it stays once shown, gone at {width}");
+                assert!(full_from.is_none(), "it stays once shown, gone at {width}");
             }
-            if let Some(people) = button_bounds(&tree, "Listening activity") {
-                shown_at.get_or_insert(width);
-                assert!(people.y0 > 700.0, "in the player bar at {width}");
-                assert!(people.x1 <= lyrics.x0, "before Lyrics at {width}");
-                assert!(people.x0 - repeat.x1 >= 10.0, "clear of Repeat at {width}");
+            if let Some(mini) = button_bounds(&tree, "Mini player") {
+                mini_from.get_or_insert(width);
+                assert!(mini.y0 > 700.0, "in the player bar at {width}");
+                assert!(lyrics.x1 < mini.x0, "right of the rest at {width}");
+                let full = full.expect("full screen outlasts the mini player");
+                assert!(mini.x1 <= full.x0, "before full screen at {width}");
             } else {
-                assert!(shown_at.is_none(), "it stays once shown, gone at {width}");
+                assert!(mini_from.is_none(), "it stays once shown, gone at {width}");
             }
+            let people = button_bounds(&tree, "Listening activity").expect("Listening activity");
+            assert!(people.y1 < 100.0, "in the top bar at {width}");
         }
         // With no devices button beside it, it fits the narrowest window.
-        assert_eq!(button_at, Some(760.0), "full screen from {button_at:?}");
+        assert_eq!(full_from, Some(760.0), "full screen from {full_from:?}");
         assert!(
-            shown_at.is_some_and(|width| Some(width) > button_at && width <= 1000.0),
-            "shown from {shown_at:?}"
+            mini_from.is_some_and(|width| Some(width) > full_from && width <= 840.0),
+            "the mini player from {mini_from:?}"
         );
+
+        // Both do from their new places what they did from the old ones.
+        let click = |app: &mut App, label: &str| {
+            let tree = listeners_frame(&ctx, app, 1280.0, vec![]);
+            let button = tree.nodes.iter().find(|(_, node)| {
+                node.role() == Role::Button
+                    && node.label().is_some_and(|text| text.starts_with(label))
+            });
+            let button = button.unwrap_or_else(|| panic!("{label}")).0;
+            let click = accessible_action(button, AccessibleAction::Click, None);
+            listeners_frame(&ctx, app, 1280.0, vec![click]);
+        };
+        click(&mut app, "Listening activity");
+        assert!(
+            app.show_listeners_panel,
+            "the people button opens the panel"
+        );
+        click(&mut app, "Mini player");
+        assert!(app.settings.winamp_window, "the mini player takes over");
         app.backend.shutdown();
     }
 

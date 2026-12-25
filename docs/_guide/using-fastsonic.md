@@ -316,11 +316,11 @@ fade at the same rate. MilkDrop has a frame rate of its own.
 
 ## Listening activity
 
-The people button in the player bar, beside Queue and Lyrics, opens what the
-other people on your music server are playing. It takes the place of the
-Queue or Lyrics panel on the right, and they take its place in turn. While
-it is open, it asks the server again every 15 seconds; it stops asking while
-the window is closed to the tray or the mini player stands in for it.
+The people button in the top bar opens what the other people on your music
+server are playing. It takes the place of the Queue or Lyrics panel on the
+right, and they take its place in turn. While it is open, it asks the server
+again every 15 seconds; it stops asking while the window is closed to the
+tray or the mini player stands in for it.
 
 Each row shows the person's initial and username, the player they listen
 in, the song and artist, and its album. A dot on the initial and bars in
@@ -341,9 +341,6 @@ extension the server does not say whether a song is paused, so a report
 younger than the song counts as listening. A server that lists nobody shows
 **Nobody else is listening**; one that refuses the request says so in the
 panel. Nothing from the panel is written to disk.
-
-In a very narrow window the people button gives way so the playback controls
-keep their room; widen the window to bring it back.
 
 ## Less motion
 

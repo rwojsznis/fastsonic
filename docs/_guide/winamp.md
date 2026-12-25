@@ -1,7 +1,8 @@
 # The Winamp Mini Player
 
-Open the mini player with Ctrl+M (Cmd+Shift+M on macOS), the shrink button, or
-**Switch to it** in Settings. It supports classic Winamp 2 `.wsz` skins and
+Open the mini player with Ctrl+M (Cmd+Shift+M on macOS), the button beside full
+screen in the player bar, or **Switch to it** in Settings. A very narrow window
+has no room for the button. It supports classic Winamp 2 `.wsz` skins and
 Windows Media Player `.wmz` skins. On a new install it opens in Fastsonic
 Wide, one of the two skins Fastsonic ships. Find Winamp skins at the
 [Winamp Skin Museum](https://skins.webamp.org).
