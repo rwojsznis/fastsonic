@@ -19,6 +19,9 @@ use sha1::{Digest, Sha1};
 const API: &str = "https://lrclib.net/api";
 /// Lyrics do not change; a cached answer is good for this long.
 const CACHE_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// A cached "none" is good for this long. The server's changes as the
+/// library gains lyrics, and LRCLIB's as people upload new songs.
+const NONE_LIFETIME: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// A candidate this far from the playing track's length is another
 /// recording, however well the names match.
 const MAX_DRIFT_SECS: f64 = 30.0;
@@ -715,10 +718,14 @@ fn cache_key(query: &Query) -> String {
 
 fn read_cache(path: &PathBuf) -> Option<Option<Lyrics>> {
     let modified = std::fs::metadata(path).ok()?.modified().ok()?;
-    if modified.elapsed().unwrap_or(CACHE_LIFETIME) >= CACHE_LIFETIME {
-        return None;
-    }
-    read_cache_contents(path)
+    let found = read_cache_contents(path)?;
+    let lifetime = if found.is_some() {
+        CACHE_LIFETIME
+    } else {
+        NONE_LIFETIME
+    };
+    let age = modified.elapsed().unwrap_or(lifetime);
+    (age < lifetime).then_some(found)
 }
 
 fn read_cache_contents(path: &Path) -> Option<Option<Lyrics>> {
@@ -889,6 +896,56 @@ mod tests {
                 ["/get", "/get", "/search", "/search"]
             );
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Someone may upload a new song's words the day after it came out, and
+    /// a library gains `.lrc` files, so a miss is asked again after a week
+    /// while found words keep a month. The server's answers are read through
+    /// `cached`, by the same rule.
+    #[tokio::test]
+    async fn a_miss_is_asked_again_after_a_week() {
+        let http = crate::http_client_builder().no_proxy().build().unwrap();
+        let root =
+            std::env::temp_dir().join(format!("fastsonic-lyrics-week-{}", std::process::id()));
+        let path = root.join(format!("{}.json", cache_key(&outage_query())));
+        let age = |days: u64| {
+            let written = std::time::SystemTime::now() - Duration::from_secs(60 * 60 * 24 * days);
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(written))
+                .unwrap();
+        };
+        // Nobody answers: whatever comes back was in the cache.
+        let silent = "http://127.0.0.1:9";
+        let words = Some(Lyrics {
+            lines: parse_lrc("[00:01.00] Kept"),
+            synced: true,
+            instrumental: false,
+        });
+        write_cache(&path, &words);
+        age(8);
+        assert_eq!(cached(&path), Some(words.clone()));
+        let kept = fetch_from(&http, silent, &root, &outage_query()).await;
+        assert_eq!(kept.unwrap(), words);
+
+        write_cache(&path, &None);
+        age(6);
+        assert_eq!(cached(&path), Some(None), "a fresh miss needs no request");
+        let missed = fetch_from(&http, silent, &root, &outage_query()).await;
+        assert_eq!(missed.unwrap(), None);
+
+        age(8);
+        assert_eq!(cached(&path), None);
+        let (api, server) = lrclib(vec![answer(r#"{"plainLyrics":"Uploaded since"}"#)]).await;
+        let found = fetch_from(&http, &api, &root, &outage_query())
+            .await
+            .unwrap();
+        assert_eq!(found.as_ref().unwrap().lines[0].text, "Uploaded since");
+        assert_eq!(server.await.unwrap(), ["/get"]);
+        assert_eq!(cached(&path), Some(found), "and the answer is kept");
         std::fs::remove_dir_all(root).unwrap();
     }
 
