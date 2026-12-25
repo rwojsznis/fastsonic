@@ -2344,6 +2344,10 @@ impl App {
             let target = match (forward, index) {
                 (true, i) if i == last => 0,
                 (true, i) => i + 1,
+                // As in the engine, the first song has none before it, so it
+                // starts again, unless something repeats: that steps back to
+                // the last, as Repeat All does.
+                (false, 0) if self.repeat_wanted == RepeatMode::Off => 0,
                 (false, 0) => last,
                 (false, i) => i - 1,
             };
@@ -10330,10 +10334,31 @@ mod tests {
         assert_eq!(app.resume_track.as_deref(), Some("sonic:track:two"));
         assert_eq!(app.resume_position_ms, 0, "it restarts the song");
 
-        // The ends of the list wrap rather than dead-ending.
+        // The first song has none before it: Previous starts it again.
         app.apply(Action::Previous, &ctx);
         assert_eq!(app.resume_track.as_deref(), Some("sonic:track:one"));
+        app.resume_position_ms = 2_000;
         app.apply(Action::Previous, &ctx);
+        assert_eq!(app.resume_track.as_deref(), Some("sonic:track:one"));
+        assert_eq!(app.resume_position_ms, 0, "it restarts the first song");
+        assert!(app.queued_play.is_none(), "and stays paused");
+
+        // While the list repeats it steps back to the last song instead, and
+        // so it does under Repeat One, which another song ends.
+        for repeat in [RepeatMode::Context, RepeatMode::Track] {
+            app.resume_track = Some("sonic:track:one".into());
+            app.repeat_wanted = repeat;
+            app.apply(Action::Previous, &ctx);
+            assert_eq!(app.resume_track.as_deref(), Some("sonic:track:three"));
+            assert_eq!(app.repeat_wanted, RepeatMode::Context);
+        }
+
+        // Next past the last song still wraps to the first.
+        app.repeat_wanted = RepeatMode::Off;
+        app.apply(Action::Next, &ctx);
+        assert_eq!(app.resume_track.as_deref(), Some("sonic:track:one"));
+        app.apply(Action::Next, &ctx);
+        app.apply(Action::Next, &ctx);
         assert_eq!(app.resume_track.as_deref(), Some("sonic:track:three"));
 
         // Play starts the selected track in its playlist.

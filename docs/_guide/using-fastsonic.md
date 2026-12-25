@@ -289,7 +289,8 @@ you quit. As in Spotify's own apps, choosing another song while one song
 repeats (Next, a Previous that steps back, a row of the queue, or playing
 something else) turns Repeat One back into repeating the whole list.
 Previous that restarts the song keeps it repeating, and so does resuming the
-song you left off at.
+song you left off at. With Repeat off, Previous on the first song starts it
+again.
 
 Play pressed before Fastsonic has connected to your server starts the music
 once it has. Pause cancels it.
