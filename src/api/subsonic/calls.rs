@@ -405,9 +405,12 @@ impl SubsonicClient {
 
     /// Lyrics from the server, synced where the library has an `.lrc`
     /// beside the file. LRCLIB stays as the fallback for everything else.
+    ///
+    /// `enhanced` asks for the times of the words as well. A server that does
+    /// not know it, one from before `songLyrics` version 2, answers as ever.
     pub async fn lyrics(&self, song_id: &str) -> Result<LyricsList> {
-        self.get("getLyricsBySongId", "lyricsList", &[param("id", song_id)])
-            .await
+        let params = [param("id", song_id), param("enhanced", true)];
+        self.get("getLyricsBySongId", "lyricsList", &params).await
     }
 
     // ---- URLs for bytes rather than JSON --------------------------------

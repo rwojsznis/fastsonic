@@ -2180,6 +2180,44 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// A server keeps the times of a song's words to itself unless it is
+    /// asked for them.
+    #[tokio::test]
+    async fn the_server_is_asked_when_each_word_is_sung() {
+        use crate::api::subsonic::headers::tests::{Listener, reply};
+        let root =
+            std::env::temp_dir().join(format!("fastsonic-server-words-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let server = Listener::new("127.0.0.1", |head| {
+            let cues = r#""cueLine":[{"index":0,"value":"one two","cue":[
+                {"start":500,"byteStart":0},{"start":900,"byteStart":4}]}],"#;
+            let cues = if head.contains("enhanced=true") {
+                cues
+            } else {
+                ""
+            };
+            let body = format!(
+                r#"{{"subsonic-response":{{"status":"ok","lyricsList":{{"structuredLyrics":[
+                {{"synced":true,{cues}"line":[{{"start":500,"value":"one two"}}]}}]}}}}}}"#
+            );
+            reply("200 OK", "Content-Type: application/json\r\n", &body)
+        });
+        let client = SubsonicClient::new(
+            crate::http_client_builder().no_proxy().build().unwrap(),
+            Arc::default(),
+            50,
+        );
+        client.set_credentials(Some(Credentials::from_password(&server.base, "me", "x")));
+        let lyrics = server_lyrics(&client, "sonic:track:tr1", &root)
+            .await
+            .unwrap();
+        let words: Vec<_> = (lyrics.lines[0].words.iter())
+            .map(|word| (word.at_ms, word.start))
+            .collect();
+        assert_eq!(words, [(500, 0), (900, 4)]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// A signed-in worker for the server at `base`, and what it reports.
     fn worker(name: &str, base: &str) -> (Worker, std::sync::mpsc::Receiver<Event>) {
         let root = std::env::temp_dir().join(format!("fastsonic-{name}-{}", std::process::id()));

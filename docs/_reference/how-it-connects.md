@@ -136,8 +136,9 @@ fetches a 640-pixel cover if needed, except on metered Windows connections.
 
 ### Lyrics
 
-Fastsonic tries `getLyricsBySongId` before LRCLIB. It caches lyrics for
-30 days and a miss for 7, and keeps older lyrics available during outages.
+Fastsonic tries `getLyricsBySongId` before LRCLIB, with `enhanced=true` for the
+times of the words where the server knows them. It caches lyrics for 30 days
+and a miss for 7, and keeps older lyrics available during outages.
 
 - Fastsonic limits LRCLIB requests to 5 seconds each and 20 seconds per
   lookup. If the exact lookup misses or briefly fails, it tries a search.

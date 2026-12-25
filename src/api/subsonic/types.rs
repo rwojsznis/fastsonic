@@ -346,6 +346,30 @@ pub struct StructuredLyrics {
     pub offset: Option<f64>,
     /// "main", "translation" or "pronunciation" (songLyrics v2).
     pub kind: Option<String>,
+    /// When the words of the lines are sung (songLyrics v2), for a request
+    /// that asked for it.
+    pub cue_line: Vec<CueLine>,
+}
+
+/// The timed words of one line of lyrics, or of one voice in it. A line
+/// shared by several voices has one of these for each, the lead's first.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CueLine {
+    /// Which line of the set, counted from zero.
+    pub index: i64,
+    /// The text that the cues count their bytes in.
+    pub value: String,
+    pub cue: Vec<Cue>,
+}
+
+/// A word or a syllable: when it starts, in milliseconds, and at which byte
+/// of its cue line's `value`.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Cue {
+    pub start: f64,
+    pub byte_start: i64,
 }
 
 /// `getLyricsBySongId`, which may carry several languages.
@@ -521,5 +545,26 @@ mod tests {
         let first = &lyrics.structured_lyrics[0];
         assert!(first.synced);
         assert_eq!(first.line[1].start, Some(2500.0));
+    }
+
+    /// The words' times come beside the lines, in the shape OpenSubsonic's
+    /// `songLyrics` version 2 documents.
+    #[test]
+    fn synced_lyrics_can_carry_the_times_of_their_words() {
+        let json = r#"{"structuredLyrics":[{"kind":"main","lang":"ko","synced":true,
+            "line":[{"start":2747,"end":6214,"value":"눈을 뜬"}],
+            "cueLine":[{"index":0,"start":2747,"end":6214,"value":"눈을 뜬","cue":[
+                {"start":2747,"end":3582,"value":"눈을","byteStart":0,"byteEnd":5},
+                {"start":3582,"end":4100,"value":"뜬","byteStart":7,"byteEnd":9}]}]}]}"#;
+        let lyrics: LyricsList = serde_json::from_str(json).unwrap();
+        let words = &lyrics.structured_lyrics[0].cue_line[0];
+        assert_eq!((words.index, words.value.as_str()), (0, "눈을 뜬"));
+        assert_eq!(
+            words.cue[1],
+            Cue {
+                start: 3582.0,
+                byte_start: 7,
+            }
+        );
     }
 }

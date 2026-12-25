@@ -146,9 +146,10 @@ impl Lyrics {
 /// says outright whether the set is synced. `offset` shifts every line, the
 /// way an `.lrc` file's `[offset:]` tag does.
 ///
-/// A server may not know the stamps an `.lrc` file puts before each word.
-/// Navidrome 0.58 leaves them in the line's `value`, and lists a line sung
-/// more than once at each of its starts, with the same stamps in it.
+/// The words are timed beside the lines, under `songLyrics` v2, or by the
+/// stamps an `.lrc` file puts before each word where the server does not know
+/// them: Navidrome 0.58 leaves those in the line's `value`, and lists a line
+/// sung more than once at each of its starts, with the same stamps in it.
 ///
 /// A song may carry several sets — translations and pronunciations under
 /// `songLyrics` v2 — so the main set in the first language is the one taken;
@@ -162,7 +163,14 @@ pub fn from_subsonic(list: &crate::api::subsonic::LyricsList) -> Option<Lyrics> 
     let lines: Vec<_> = set
         .line
         .iter()
-        .map(|line| (line, words_without_stamps(line.value.trim_start())))
+        .enumerate()
+        .map(|(index, line)| {
+            let (text, mut words) = words_without_stamps(line.value.trim_start());
+            if words.is_empty() {
+                words = cued_words(&set.cue_line, index, &text).unwrap_or_default();
+            }
+            (line, (text, words))
+        })
         .filter(|(_, (text, _))| !text.is_empty() && text != "\u{266a}")
         .collect();
     if lines.is_empty() {
@@ -187,6 +195,37 @@ pub fn from_subsonic(list: &crate::api::subsonic::LyricsList) -> Option<Lyrics> 
         synced,
         instrumental: false,
     })
+}
+
+/// The words of the line at `index` as the server's cues time them. Where
+/// several voices share the line they are the lead's, who comes first. `None`
+/// when the cues do not fit `text`, whatever a server got wrong: each has to
+/// start a character of it, none before the one it follows.
+fn cued_words(
+    lines: &[crate::api::subsonic::types::CueLine],
+    index: usize,
+    text: &str,
+) -> Option<Vec<Word>> {
+    let line = lines
+        .iter()
+        .find(|line| usize::try_from(line.index) == Ok(index))?;
+    let sung = line.value.trim_start();
+    let cut = line.value.len() - sung.len();
+    let from = text.find(sung.trim_end())?;
+    let mut words: Vec<Word> = Vec::with_capacity(line.cue.len());
+    for cue in &line.cue {
+        let start = usize::try_from(cue.byte_start).ok()?.saturating_sub(cut);
+        let start = from.checked_add(start)?;
+        let after = words.last().is_none_or(|word| word.start <= start);
+        if !after || !text.is_char_boundary(start) {
+            return None;
+        }
+        words.push(Word {
+            at_ms: cue.start as u32,
+            start,
+        });
+    }
+    Some(words)
 }
 
 /// The cached answer at `path`, while it is fresh.
@@ -1426,6 +1465,91 @@ mod tests {
                 assert_ne!(moved.at_ms, line.at_ms);
                 assert_eq!(from_line(moved), from_line(line), "offset {offset}");
             }
+        }
+    }
+
+    /// The server's lyrics with the words timed beside the lines, as
+    /// `songLyrics` version 2 sends them.
+    fn cued(lines: serde_json::Value, cues: serde_json::Value, offset: f64) -> Vec<Line> {
+        let list = serde_json::json!({"structuredLyrics": [
+            {"kind": "translation", "synced": true, "line": [{"start": 0, "value": "no"}]},
+            {"synced": true, "offset": offset, "line": lines, "cueLine": cues},
+        ]});
+        from_subsonic(&serde_json::from_value(list).unwrap())
+            .unwrap()
+            .lines
+    }
+
+    /// A server that keeps the stamps out of the text says beside it when
+    /// each word is sung. A line without that is timed as a whole, one that
+    /// repeats has words of its own, and the offset moves them all.
+    #[test]
+    fn the_servers_cues_time_the_words() {
+        let cue = |start: u32, at: usize| serde_json::json!({"start": start, "byteStart": at});
+        let lines = serde_json::json!([
+            {"start": 500, "value": "Word by word"},
+            {"start": 2_500, "value": "Whole line"},
+            {"start": 4_000, "value": " 눈을 뜬"},
+            {"start": 9_000, "value": "Word by word"},
+            {"start": 12_000, "value": "Hello echo"},
+        ]);
+        let cues = serde_json::json!([
+            {"index": 0, "value": "Word by word",
+             "cue": [cue(500, 0), cue(1_000, 5), cue(1_500, 8)]},
+            {"index": 2, "value": " 눈을 뜬", "cue": [cue(4_000, 1), cue(4_600, 8)]},
+            {"index": 3, "value": "Word by word",
+             "cue": [cue(9_000, 0), cue(9_700, 5), cue(9_900, 8)]},
+            {"index": 4, "agentId": "lead", "value": "Hello", "cue": [cue(12_300, 0)]},
+            {"index": 4, "agentId": "echo", "value": "echo", "cue": [cue(12_900, 0)]},
+        ]);
+        let sung = cued(lines.clone(), cues.clone(), 0.0);
+        let expected = [
+            vec![(500, "Word "), (1_000, "by "), (1_500, "word")],
+            vec![],
+            vec![(4_000, "눈을 "), (4_600, "뜬")],
+            vec![(9_000, "Word "), (9_700, "by "), (9_900, "word")],
+            // The lead's words, the last with what the others sing after it.
+            vec![(12_300, "Hello echo")],
+        ];
+        for (line, expected) in sung.iter().zip(expected) {
+            let words: Vec<_> = (line.words.iter().enumerate())
+                .map(|(index, word)| (word.at_ms, &line.text[word.start..line.word_end(index)]))
+                .collect();
+            assert_eq!(words, expected, "{}", line.text);
+        }
+        for (moved, line) in cued(lines, cues, 200.0).iter().zip(&sung) {
+            let by = moved.at_ms.unwrap() - line.at_ms.unwrap();
+            assert_eq!(by, 200);
+            for (moved, word) in moved.words.iter().zip(&line.words) {
+                assert_eq!((moved.at_ms - word.at_ms, moved.start), (by, word.start));
+            }
+        }
+    }
+
+    /// Cues that do not fit their line, whatever a server got wrong, leave it
+    /// timed as a whole: the text is cut nowhere it could not be.
+    #[test]
+    fn cues_that_do_not_fit_their_line_are_not_used() {
+        for (index, value, starts) in [
+            (0, "눈을 뜬", vec![0, 1]),
+            (0, "눈을 뜬", vec![0, 99]),
+            (0, "눈을 뜬", vec![-1]),
+            (0, "눈을 뜬", vec![i64::MAX]),
+            (0, "눈을 뜬", vec![7, 0]),
+            (0, "another line", vec![0, 8]),
+            (1, "눈을 뜬", vec![0]),
+            (-1, "눈을 뜬", vec![0]),
+        ] {
+            let cues: Vec<_> = (starts.iter())
+                .map(|at| serde_json::json!({"start": 1_000, "byteStart": at}))
+                .collect();
+            let lines = serde_json::json!([{"start": 1_000, "value": "눈을 뜬"}]);
+            let cues = serde_json::json!([{"index": index, "value": value, "cue": cues}]);
+            let line = Line {
+                at_ms: Some(1_000),
+                ..Line::untimed("눈을 뜬".into())
+            };
+            assert_eq!(cued(lines, cues, 0.0), [line], "{index} {value} {starts:?}");
         }
     }
 
