@@ -386,7 +386,7 @@ pub fn show<R>(
             kind: Kind::Ordinary,
             id: output.id,
             layer,
-            rect: output.inner_rect.intersect(clip),
+            rect: area_rect(ui, output.inner_rect, clip),
             max,
             input: Input::read(ui.ctx()),
             state: output.state,
@@ -398,6 +398,31 @@ pub fn show<R>(
         });
     }
     output
+}
+
+/// `inner_rect` ending where the area really ends along `ui`'s layout.
+///
+/// egui hands back the rect it had before the area shrank to its contents: a
+/// shelf's reaches down over every shelf below it, and has no height at all
+/// once the page runs past its first screen. Where `ui` puts its next widget
+/// is settled after that, so it tells where the area ended.
+fn area_rect(ui: &Ui, inner_rect: Rect, clip: Rect) -> Rect {
+    let mut rect = inner_rect;
+    let layout = ui.layout();
+    if !layout.main_wrap() {
+        let cursor = ui.cursor();
+        let spacing = ui.spacing().item_spacing;
+        match layout.main_dir() {
+            egui::Direction::TopDown => {
+                rect.max.y = (cursor.min.y - spacing.y).max(rect.min.y);
+            }
+            egui::Direction::LeftToRight => {
+                rect.max.x = (cursor.min.x - spacing.x).max(rect.min.x);
+            }
+            egui::Direction::BottomUp | egui::Direction::RightToLeft => {}
+        }
+    }
+    rect.intersect(clip)
 }
 
 /// Reading elsewhere stops automatic lyric following only after a scrollable

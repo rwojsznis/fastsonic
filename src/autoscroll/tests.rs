@@ -403,6 +403,106 @@ fn a_nested_horizontal_shelf_keeps_its_axis_and_never_scrolls_the_outer_page() {
     assert_eq!(offsets[1], Vec2::ZERO);
 }
 
+/// The rect egui reports for a shelf covers the shelves under it, and has no
+/// height for a shelf the page has to be scrolled down to. Neither may decide
+/// which shelf a middle click belongs to.
+#[test]
+fn middle_clicking_a_lower_horizontal_shelf_scrolls_that_shelf_not_the_first_overflowing_one() {
+    const SCREEN: Vec2 = Vec2::new(500.0, 420.0);
+    for (clicked, page_offset) in [(1, 0.0), (2, 400.0)] {
+        let ctx = Context::default();
+        let mut controller = Autoscroll::default();
+        let mut frame = 0;
+        let mut render = |events| {
+            frame += 1;
+            let mut card = Pos2::ZERO;
+            let mut page = Id::NULL;
+            let mut shelves = [Id::NULL; 3];
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)),
+                    events,
+                    time: Some(frame as f64 / 60.0),
+                    ..Default::default()
+                },
+                |ui| {
+                    controller.begin(&ctx, true);
+                    page = show(
+                        ui,
+                        ScrollArea::vertical()
+                            .id_salt("page")
+                            .vertical_scroll_offset(page_offset)
+                            .animated(false),
+                        egui::Vec2b::new(false, true),
+                        |ui| {
+                            for (shelf, id) in shelves.iter_mut().enumerate() {
+                                *id = show(
+                                    ui,
+                                    ScrollArea::horizontal().id_salt(shelf).animated(false),
+                                    egui::Vec2b::new(true, false),
+                                    |ui| {
+                                        ui.horizontal(|ui| {
+                                            for index in 0..12 {
+                                                let response = ui.add_sized(
+                                                    [160.0, 60.0],
+                                                    egui::Button::new(format!("{shelf} {index}")),
+                                                );
+                                                row(ui, &response);
+                                                if shelf == clicked && index == 0 {
+                                                    card = response.rect.center();
+                                                }
+                                            }
+                                        });
+                                    },
+                                )
+                                .id;
+                                // The last shelf is below the first screen.
+                                ui.add_space(if shelf == 1 { SCREEN.y } else { 16.0 });
+                            }
+                            ui.allocate_space(egui::vec2(200.0, 900.0));
+                        },
+                    )
+                    .id;
+                    controller.finish(&ctx, true);
+                },
+            );
+            output.textures_delta.clear();
+            let offset = |id| egui::scroll_area::State::load(&ctx, id).unwrap().offset;
+            (
+                card,
+                controller.active(),
+                shelves.map(offset),
+                offset(page).y,
+            )
+        };
+        render(vec![]);
+        let (anchor, ..) = render(vec![]);
+        assert!(
+            Rect::from_min_size(Pos2::ZERO, SCREEN).contains(anchor),
+            "shelf {clicked} is on screen, at {anchor}"
+        );
+        let (_, active, ..) = render(vec![
+            egui::Event::PointerMoved(anchor),
+            button(anchor, egui::PointerButton::Middle, true),
+        ]);
+        assert!(active, "a card of shelf {clicked} arms the gesture");
+        render(vec![button(anchor, egui::PointerButton::Middle, false)]);
+        let aside = anchor + egui::vec2(120.0, 0.0);
+        let (_, active, offsets, page) = render(vec![egui::Event::PointerMoved(aside)]);
+        assert!(active);
+        for (shelf, offset) in offsets.into_iter().enumerate() {
+            assert_eq!(
+                offset.x > 0.0,
+                shelf == clicked,
+                "a click on shelf {clicked} moved shelf {shelf} by {}",
+                offset.x
+            );
+            assert_eq!(offset.y, 0.0);
+        }
+        assert_eq!(page, page_offset, "the page stays still");
+    }
+}
+
 #[test]
 fn the_skinned_playlist_accumulates_fractional_motion_and_returns_whole_row_updates() {
     let ctx = Context::default();
