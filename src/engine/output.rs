@@ -16,7 +16,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 use std::time::{Duration, Instant};
 
 use cpal::traits::DeviceTrait;
@@ -104,6 +104,8 @@ struct Stream {
     /// The rate the device runs at. Everything appended is at this rate.
     rate: u32,
     clock: QueueClock,
+    /// The track appended last, and who has it.
+    track: Option<(Token, Arc<Claim>)>,
     /// Whether anything has been appended since the last reset.
     fed: bool,
     last_append: Option<Instant>,
@@ -143,6 +145,7 @@ impl Stream {
             failed,
             rate,
             clock: QueueClock::default(),
+            track: None,
             fed: false,
             last_append: None,
             transport,
@@ -455,17 +458,45 @@ impl Output {
             samples,
         );
         room.appended(frames as u64);
+        if stream.track.as_ref().is_none_or(|(last, _)| *last != token) {
+            stream.track = Some((token, Arc::default()));
+        }
+        let (_, claim) = stream.track.as_ref().expect("the track just named");
         stream.sink.append(TransitionSource::new(
             source,
             Arc::clone(&stream.transport),
             Arc::clone(&stream.volume),
             room,
+            Arc::clone(claim),
         ));
         let dur = Duration::from_secs_f64(frames as f64 / f64::from(stream.rate));
         stream.clock.push(Chunk { dur, token, from });
         stream.fed = true;
         stream.last_append = Some(now);
         Ok(dur)
+    }
+
+    /// Takes back a track appended behind another, so that the device plays
+    /// none of it and the queue ends where the other track does. `false` if
+    /// the device has begun it, which makes it the one being heard.
+    pub(crate) fn take_back(&self, token: Token) -> bool {
+        self.open
+            .as_ref()
+            .and_then(|stream| stream.track.as_ref())
+            .filter(|(last, _)| *last == token)
+            // Nothing of it is queued, here or on a device that went away.
+            .is_none_or(|(_, claim)| claim.take_back())
+    }
+
+    /// How much sound the device may still hold once [`Output::drained`]
+    /// says that the queue has been played. Resting the device then cuts
+    /// that off, and it is heard at the next Play instead.
+    pub(crate) fn device_buffer(&self) -> Duration {
+        let longest = *crate::sink::BUFFER_MS_RANGE.end();
+        let asked = self
+            .buffer_ms
+            .clamp(crate::sink::DEFAULT_BUFFER_MS, longest);
+        Duration::from_millis(u64::from(asked))
     }
 
     /// Arms the wake for when the device has played `refill` of what is
@@ -728,6 +759,39 @@ impl Room {
     }
 }
 
+/// Who has a track whose sound waits in the sink behind another's: the
+/// device, from the first sample it plays of it, or the engine, if it took
+/// the track back before that. Whoever asks first has it for good, so a
+/// track is either played or not heard at all.
+#[derive(Debug, Default)]
+struct Claim(AtomicU8);
+
+impl Claim {
+    const PLAYED: u8 = 1;
+    const TAKEN_BACK: u8 = 2;
+
+    /// Asked on the device's thread: whether to play the track.
+    fn play(&self) -> bool {
+        self.settle(Self::PLAYED)
+    }
+
+    fn take_back(&self) -> bool {
+        self.settle(Self::TAKEN_BACK)
+    }
+
+    fn settle(&self, wanted: u8) -> bool {
+        // An engine that asks too late then also sees the chunks before the
+        // track as played, and [`Output::heard`] names the track.
+        match self
+            .0
+            .compare_exchange(0, wanted, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => true,
+            Err(settled) => settled == wanted,
+        }
+    }
+}
+
 /// Watches a playing stream for a clock that does not move.
 #[derive(Debug)]
 struct Stall {
@@ -892,6 +956,10 @@ struct TransitionSource {
     transport: Arc<Envelope>,
     volume: Arc<VolumeRamp>,
     room: Arc<Room>,
+    /// The track's, asked for before the chunk's first sample: a chunk of a
+    /// track that was taken back has none.
+    claim: Arc<Claim>,
+    begun: bool,
     /// The chunk's length, counted out of `room` when rodio lets go of it.
     frames: u64,
     channel: usize,
@@ -904,6 +972,7 @@ impl TransitionSource {
         transport: Arc<Envelope>,
         volume: Arc<VolumeRamp>,
         room: Arc<Room>,
+        claim: Arc<Claim>,
     ) -> Self {
         // Nothing has been taken from it yet, so this is its whole length.
         let frames = (inner.size_hint().0 / CHANNELS) as u64;
@@ -912,6 +981,8 @@ impl TransitionSource {
             transport,
             volume,
             room,
+            claim,
+            begun: false,
             frames,
             channel: 0,
             gain: 1.0,
@@ -931,6 +1002,12 @@ impl Iterator for TransitionSource {
     type Item = f32;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if !self.begun {
+            if !self.claim.play() {
+                return None;
+            }
+            self.begun = true;
+        }
         let sample = self.inner.next()?;
         if self.channel == 0 {
             self.gain = self.transport.next_gain() * self.volume.next_gain();
@@ -1163,13 +1240,13 @@ pub(crate) mod fake {
             }
         }
 
-        /// Plays the next `length` of what it was given.
-        pub(crate) fn play(&self, length: Duration) {
+        /// Plays the next `length` of what it was given, and answers with it.
+        pub(crate) fn play(&self, length: Duration) -> Vec<f32> {
             let mut state = self.0.borrow_mut();
             let rate = state.rate.expect("a device plugged in");
             let samples = (length.as_secs_f64() * f64::from(rate)) as usize * CHANNELS;
             let (sound, _) = state.open.as_mut().expect("a stream open on it");
-            sound.take(samples).for_each(drop);
+            sound.take(samples).collect()
         }
 
         /// How many times it was asked to open.
@@ -1439,6 +1516,7 @@ mod tests {
             envelope,
             VolumeRamp::at(8, 1.0),
             Room::new(Arc::new(|| {})),
+            Arc::default(),
         )
         .collect();
         assert_eq!(samples.len(), 8);
@@ -1498,6 +1576,7 @@ mod tests {
                     Arc::clone(&transport),
                     Arc::clone(&volume),
                     Room::new(Arc::new(|| {})),
+                    Arc::default(),
                 )
             })
             .collect();
@@ -1531,6 +1610,7 @@ mod tests {
             Envelope::at(8, SCALE),
             VolumeRamp::at(8, 1.0),
             Arc::clone(room),
+            Arc::default(),
         )
     }
 
@@ -1741,6 +1821,27 @@ mod tests {
         let mut silent = Output::new(None, 100, 0, Arc::new(|_| {}), Arc::new(|| {}));
         fake::Device::under(&mut silent, 44_100).unplug();
         assert_eq!(silent.rate(), Err(OpenError::NoDevice.to_string()));
+    }
+
+    /// A track queued behind another is taken back whole, and the queue ends
+    /// where the other does. Once the device has begun it, it plays on.
+    #[test]
+    fn a_track_is_taken_back_until_it_is_heard() {
+        let next = [1.0; 4_410 * CHANNELS];
+        for begun in [false, true] {
+            let (mut output, device, _) = playing();
+            for chunk in 0..2 {
+                output.append(&next, 8, ms(100 * chunk)).unwrap();
+            }
+            if begun {
+                device.play(ms(320));
+            }
+            assert_eq!(output.take_back(8), !begun);
+            assert!(output.take_back(9), "nothing of it is queued");
+            let heard = device.play(ms(320));
+            assert_eq!(heard.contains(&1.0), begun);
+            assert!(output.drained());
+        }
     }
 
     /// A playing output whose device stopped asking for sound, with no

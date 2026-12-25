@@ -1,11 +1,14 @@
 //! Widgets shared by every view: covers, cards, track rows, menus, sliders.
 
+use std::time::{Duration, Instant};
+
 use egui::{
     Align, Color32, CornerRadius, Layout, Rect, Sense, Stroke, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 
 use crate::api::models::*;
 use crate::app::App;
+use crate::engine::SleepTimer;
 use crate::model::{Action, Dialog, DragAlbum, DragEntry, DragTrack, Page, RowContext, RowPick};
 use crate::theme::{self, Icon, Palette};
 use crate::util;
@@ -1434,6 +1437,10 @@ fn item_menu_at(
             rows: vec![(index, uri.clone())],
         });
     }
+    // It pauses what plays now, so no other song's menu has it.
+    if app.current_track_uri().as_deref() == Some(uri.as_str()) {
+        sleep_timer_menu(ui, app);
+    }
     {
         let saved = app.is_saved(&uri).unwrap_or(false);
         let (icon, text) = if saved {
@@ -1534,6 +1541,58 @@ fn item_menu_at(
     }
     let PlayableItem::Track(track) = item;
     copy_details_menu(ui, app, track);
+}
+
+/// Sets, shows and cancels the engine's sleep timer.
+fn sleep_timer_menu(ui: &mut Ui, app: &mut App) {
+    let palette = app.palette;
+    let timer = app.local.sleep;
+    let label = match timer {
+        None => "Sleep timer".to_owned(),
+        Some(SleepTimer::SongEnd) => "Sleep timer: End of song".to_owned(),
+        Some(SleepTimer::At(end)) => {
+            let (left, wait) = countdown(end.saturating_duration_since(Instant::now()));
+            // Only an open menu gets here, so only that redraws an idle
+            // window, and at the end the engine does. egui wakes it a frame
+            // early, which the extra time makes up for.
+            if !wait.is_zero() {
+                ui.ctx()
+                    .request_repaint_after(wait + Duration::from_millis(20));
+            }
+            format!("Sleep timer: {left}")
+        }
+    };
+    menu_submenu(ui, &palette, Some(Icon::Clock), &label, |ui| {
+        ui.set_width(200.0);
+        let engine = app.local.connected;
+        for minutes in [5, 10, 15, 30, 45, 60] {
+            if menu_item_enabled(ui, &palette, None, &format!("{minutes} min"), engine) {
+                let end = Instant::now() + Duration::from_secs(minutes * 60);
+                let timer = Some(SleepTimer::At(end));
+                app.actions.push(Action::SetSleepTimer(timer));
+            }
+        }
+        // The last session's song has not begun, so it has no end to come.
+        let song = app.now_playing().is_some_and(|now| !now.resuming);
+        if menu_item_enabled(ui, &palette, None, "End of song", song) {
+            let timer = Some(SleepTimer::SongEnd);
+            app.actions.push(Action::SetSleepTimer(timer));
+        }
+        if timer.is_some() && menu_item(ui, &palette, None, "Cancel timer") {
+            app.actions.push(Action::SetSleepTimer(None));
+        }
+    });
+}
+
+/// The time left, to the second that has begun, and how long until that
+/// reads differently.
+fn countdown(left: Duration) -> (String, Duration) {
+    let seconds = left.as_millis().div_ceil(1_000) as u32;
+    let next = Duration::from_secs(u64::from(seconds.saturating_sub(1)));
+    (
+        util::format_duration_ms(seconds * 1_000),
+        left.saturating_sub(next),
+    )
 }
 
 /// The song's title, its artists, or both as "Artist - Title", each
@@ -4048,6 +4107,23 @@ mod tests {
         track.items.push(named("sonic:track:b", "Fitraten"));
         track.items.push(named("sonic:track:c", "Third"));
         assert_eq!(drag_label(&track), "Kora Panna + 2 more");
+    }
+
+    /// The time left counts the second that has begun, as a kitchen timer
+    /// does, and is drawn again when it reads differently.
+    #[test]
+    fn a_countdown_shows_the_second_that_has_begun() {
+        for (left, shown, wait) in [
+            (3_600_000, "1:00:00", 1_000),
+            (300_000, "5:00", 1_000),
+            (299_999, "5:00", 999),
+            (299_000, "4:59", 1_000),
+            (250, "0:01", 250),
+            (0, "0:00", 0),
+        ] {
+            let expected = (shown.to_owned(), Duration::from_millis(wait));
+            assert_eq!(countdown(Duration::from_millis(left)), expected);
+        }
     }
 
     #[test]

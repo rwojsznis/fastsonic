@@ -485,6 +485,14 @@ soon as the window shows again. The thread that feeds the sound card keeps
 its priority, so playback is not affected. If you set efficiency mode
 yourself in Task Manager, Fastsonic leaves it alone.
 
+## Sleep timer
+
+Right-click the song that is playing, in the player bar or in any list, and
+choose **Sleep timer** to pause after 5 to 60 minutes or at the end of the
+song; the same menu then shows the time left and cancels it. A countdown runs
+on while the music is paused, and choosing another song cancels a stop at the
+end of this one.
+
 ## Sleep while playing
 
 While music plays, Fastsonic keeps the computer from going to sleep on its

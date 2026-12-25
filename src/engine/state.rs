@@ -151,6 +151,16 @@ impl Format {
     }
 }
 
+/// When a sleep timer pauses playback. It lasts no longer than the app runs:
+/// an engine hands it to the one replacing it, and nothing saves it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SleepTimer {
+    /// At this moment, if something is playing then.
+    At(Instant),
+    /// When the song being heard has played to its end.
+    SongEnd,
+}
+
 /// The snapshot pushed to the interface whenever something changed.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LocalState {
@@ -173,6 +183,8 @@ pub struct LocalState {
     /// The format of the song being heard, once it has opened. A song
     /// joined behind it for a gapless join has none here until it is heard.
     pub format: Option<Format>,
+    /// The sleep timer, while one is set.
+    pub sleep: Option<SleepTimer>,
 }
 
 /// What playback was doing when its engine was replaced, so the next one
@@ -353,6 +365,8 @@ pub enum PlayerCommand {
     VolumePreview(u16),
     Shuffle(bool),
     Repeat(RepeatMode),
+    /// Set the sleep timer in place of any other, or cancel it.
+    Sleep(Option<SleepTimer>),
     Load(LoadSpec),
     /// Connect's "take over this device". Nothing to take over now.
     Activate,

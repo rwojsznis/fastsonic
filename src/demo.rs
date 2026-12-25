@@ -880,6 +880,7 @@ pub fn populate(app: &mut App) {
             kbps: Some(1_480),
             output_rate: Some(48_000),
         }),
+        sleep: None,
     });
 }
 
@@ -4789,6 +4790,199 @@ mod tests {
                 if items.iter().map(|item| item.uri()).eq(picked.iter().map(String::as_str))),
             "{:?}",
             app.actions
+        );
+        app.backend.shutdown();
+    }
+
+    /// One frame of `item`'s menu, drawn on its own.
+    fn song_menu_frame(
+        ctx: &egui::Context,
+        app: &mut App,
+        item: &PlayableItem,
+        events: Vec<egui::Event>,
+    ) -> egui::accesskit::TreeUpdate {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(760.0, 620.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| crate::ui::widgets::item_menu(ui, app, item, None, None),
+        );
+        output.textures_delta.clear();
+        output.platform_output.accesskit_update.unwrap()
+    }
+
+    /// What the sleep timer's entry says in `item`'s menu, if it has one.
+    fn sleep_timer_entry(tree: &egui::accesskit::TreeUpdate) -> Option<&str> {
+        tree.nodes
+            .iter()
+            .filter_map(|(_, node)| node.label())
+            .find(|label| label.starts_with("Sleep timer"))
+    }
+
+    /// `item`'s menu with the sleep timer's choices open.
+    fn sleep_timer_choices(
+        ctx: &egui::Context,
+        app: &mut App,
+        item: &PlayableItem,
+    ) -> egui::accesskit::TreeUpdate {
+        use egui::accesskit::{Action, Role};
+        let tree = song_menu_frame(ctx, app, item, vec![]);
+        let label = sleep_timer_entry(&tree)
+            .expect("the sleep timer")
+            .to_owned();
+        let entry = accessible_node(&tree, &label, Role::Button);
+        let click = accessible_action(entry, Action::Click, None);
+        song_menu_frame(ctx, app, item, vec![click]);
+        song_menu_frame(ctx, app, item, vec![]);
+        song_menu_frame(ctx, app, item, vec![])
+    }
+
+    /// The sleep timer pauses what is playing, so that song's menu has it
+    /// and no other does. Each choice goes to the engine, and what the menu
+    /// shows is what the engine then says.
+    #[test]
+    fn only_the_playing_songs_menu_sets_the_sleep_timer() {
+        use crate::engine::{PlayerCommand, SleepTimer};
+        use egui::accesskit::{Action as Accessible, Role};
+        use std::time::Duration;
+        let (ctx, mut app) = accessible_app("sleep-timer-menu");
+        app.backend.set_offline(true);
+        let playing = app.now_playing_item().expect("the player bar's song");
+        let other = song(&track_uri("trk5"), "Another song");
+        let shown = |app: &mut App, item: &PlayableItem| {
+            let tree = song_menu_frame(&ctx, app, item, vec![]);
+            sleep_timer_entry(&tree).map(str::to_owned)
+        };
+        let choose = |app: &mut App, choice: &str| {
+            let tree = sleep_timer_choices(&ctx, app, &playing);
+            let choice = accessible_node(&tree, choice, Role::Button);
+            let click = accessible_action(choice, Accessible::Click, None);
+            song_menu_frame(&ctx, app, &playing, vec![click]);
+            for action in std::mem::take(&mut app.actions) {
+                app.apply(action, &ctx);
+            }
+            app.backend.asked()
+        };
+        let song_end = Some(SleepTimer::SongEnd);
+        assert_eq!(shown(&mut app, &playing).as_deref(), Some("Sleep timer"));
+        assert_eq!(shown(&mut app, &other), None);
+        assert_eq!(
+            choose(&mut app, "End of song"),
+            [PlayerCommand::Sleep(song_end)]
+        );
+        assert_eq!(
+            shown(&mut app, &playing).as_deref(),
+            Some("Sleep timer"),
+            "nothing is guessed at"
+        );
+
+        app.local.sleep = song_end;
+        assert_eq!(
+            shown(&mut app, &playing).as_deref(),
+            Some("Sleep timer: End of song")
+        );
+        assert_eq!(shown(&mut app, &other), None);
+        assert_eq!(
+            choose(&mut app, "Cancel timer"),
+            [PlayerCommand::Sleep(None)]
+        );
+
+        let asked = choose(&mut app, "45 min");
+        let [PlayerCommand::Sleep(Some(SleepTimer::At(end)))] = asked[..] else {
+            panic!("a countdown was asked for, not {asked:?}");
+        };
+        let left = end.saturating_duration_since(Instant::now());
+        assert!(left > Duration::from_secs(44 * 60) && left <= Duration::from_secs(45 * 60));
+        app.local.sleep = Some(SleepTimer::At(end));
+        let running = shown(&mut app, &playing).expect("the timer that runs");
+        assert!(
+            running == "Sleep timer: 45:00" || running.starts_with("Sleep timer: 44:"),
+            "{running}"
+        );
+        app.backend.shutdown();
+    }
+
+    /// The menu offers only what the engine can do: no end of a song that it
+    /// has not begun, no timer before it is there, and nothing to cancel
+    /// while none runs.
+    #[test]
+    fn the_sleep_timer_offers_what_the_engine_can_do() {
+        use egui::accesskit::Role;
+        let (ctx, mut app) = accessible_app("sleep-timer-choices");
+        app.backend.set_offline(true);
+        let playing = app.now_playing_item().expect("the player bar's song");
+        let offers = |app: &mut App| {
+            let tree = sleep_timer_choices(&ctx, app, &playing);
+            // Closed again, for the next look to open.
+            sleep_timer_choices(&ctx, app, &playing);
+            let cancels = tree
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Cancel timer"));
+            assert!(!cancels);
+            ["5 min", "60 min", "End of song"].map(|choice| {
+                let id = accessible_node(&tree, choice, Role::Button);
+                let (_, node) = tree.nodes.iter().find(|(node, _)| *node == id).unwrap();
+                // An entry fills its menu, which left to itself is 600 wide.
+                let width = node.bounds().expect("a choice on screen").width();
+                assert!((width - 200.0).abs() < 1.0, "{width} wide");
+                !node.is_disabled()
+            })
+        };
+        assert_eq!(offers(&mut app), [true, true, true]);
+
+        // The song of the last session, before anything plays.
+        app.resume_track = Some(playing.uri().to_owned());
+        app.local = LocalState {
+            connected: true,
+            ..LocalState::default()
+        };
+        assert!(app.now_playing().is_some_and(|now| now.resuming));
+        assert_eq!(offers(&mut app), [true, true, false]);
+        app.local.connected = false;
+        assert_eq!(offers(&mut app), [false, false, false]);
+        app.backend.shutdown();
+    }
+
+    /// The time left counts down in an open menu, a frame a second. With no
+    /// menu open, a timer leaves an idle window asleep.
+    #[test]
+    fn a_sleep_timer_redraws_only_an_open_menu() {
+        use crate::engine::SleepTimer;
+        use std::time::Duration;
+        let (ctx, mut app) = accessible_app("sleep-timer-redraw");
+        app.backend.set_offline(true);
+        app.local.playback = Playback::Paused;
+        let size = egui::vec2(1280.0, 800.0);
+        let without = settled_delay(&ctx, &mut app, size);
+        let end = Instant::now() + Duration::from_secs(590);
+        app.local.sleep = Some(SleepTimer::At(end));
+        let asleep = settled_delay(&ctx, &mut app, size);
+        assert_eq!(asleep, without, "it draws no frames of its own");
+        assert!(asleep > Duration::from_secs(2), "{asleep:?}");
+
+        let frame = |app: &mut App, events| {
+            view_frame_sized(&ctx, app, events, |app, ui| app.frame_ui(ui), size)
+        };
+        let title = app.now_playing().unwrap().title;
+        let text = frame(&mut app, vec![]);
+        let titles = text.iter().filter(|(text, _)| *text == title);
+        let lowest = titles.max_by(|(_, a), (_, b)| a.top().total_cmp(&b.top()));
+        let at = lowest.expect("the player bar's title").1.center();
+        frame(&mut app, pointer_click(at, egui::PointerButton::Secondary));
+        frame(&mut app, vec![]);
+        let text = frame(&mut app, vec![]);
+        let shown = |(text, _): &(String, _)| text.starts_with("Sleep timer: 9:");
+        assert!(text.iter().any(shown), "the player bar's menu is open");
+        let counting = settled_delay(&ctx, &mut app, size);
+        assert!(
+            counting > Duration::ZERO && counting <= Duration::from_millis(1_020),
+            "the next second is drawn when it begins, not in {counting:?}"
         );
         app.backend.shutdown();
     }

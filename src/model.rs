@@ -1079,6 +1079,8 @@ pub enum Action {
     CycleRepeat,
     SetShuffle(bool),
     SetRepeat(crate::engine::RepeatMode),
+    /// Sets the sleep timer, or cancels it.
+    SetSleepTimer(Option<crate::engine::SleepTimer>),
     AddToQueue {
         uri: String,
         label: String,

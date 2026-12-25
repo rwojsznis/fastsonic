@@ -6107,6 +6107,7 @@ impl App {
                 self.set_repeat(mode.next());
             }
             Action::SetRepeat(mode) => self.set_repeat(mode),
+            Action::SetSleepTimer(timer) => self.backend.player(PlayerCommand::Sleep(timer)),
             Action::AddToQueue { uri, label } => self.add_to_queue(uri, label),
             Action::QueueMany { songs } => {
                 // Each picked row is its own ask, so a song picked twice is
@@ -12020,6 +12021,52 @@ mod tests {
         app.attach(&ctx);
         assert_eq!(buttons(&app.thumb_state(false))[1].icon, Icon::Play);
         assert!(!app.thumb_state(false).dark);
+    }
+
+    /// A sleep timer ends in the engine, with nothing asked for here. What
+    /// shows or controls the playback then offers Play, even if Play was
+    /// pressed a moment before: in the middle of a song after a countdown,
+    /// and on the next song's start after the end of one.
+    #[test]
+    fn a_sleep_timer_that_ends_leaves_every_control_paused() {
+        use crate::engine::SleepTimer;
+        use crate::skin::wmp::deck::PlayState;
+        let at = |playback, song: &str, position_ms, sleep| LocalState {
+            connected: true,
+            playback,
+            track: Some(crate::engine::LocalTrack {
+                uri: format!("sonic:track:{song}"),
+                duration_ms: 60_000,
+                ..Default::default()
+            }),
+            position_ms,
+            sleep,
+            ..Default::default()
+        };
+        let countdown = Some(SleepTimer::At(Instant::now()));
+        for (timer, ended, skin) in [
+            (countdown, ("a", 30_000), PlayState::Paused),
+            // As a skin shows any song that waits at its start.
+            (Some(SleepTimer::SongEnd), ("b", 0), PlayState::Stopped),
+        ] {
+            let mut app = headless_app();
+            app.handle_local(at(Playback::Playing, "a", 30_000, timer));
+            app.optimistic_playing = Some((true, Instant::now()));
+            app.refresh_frame_now();
+            assert!(app.thumb_state(true).playing);
+            assert!(app.control_snapshot().starts_with("playing"));
+
+            app.handle_local(at(Playback::Paused, ended.0, ended.1, None));
+            app.refresh_frame_now();
+            let now = app.now_playing().expect("the song that waits");
+            assert!(now.uri.ends_with(ended.0) && now.position_ms == ended.1);
+            assert!(!now.playing && !now.loading);
+            assert!(!app.believed_playing());
+            assert!(!app.thumb_state(true).playing);
+            assert!(app.control_snapshot().starts_with("paused"));
+            assert_eq!(app.wmp_deck().state, skin);
+            app.backend.shutdown();
+        }
     }
 
     /// Rule 4: Next asks the engine, which takes the top row off before it

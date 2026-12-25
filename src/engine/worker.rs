@@ -33,12 +33,12 @@ use crate::api::subsonic::{Child, SubsonicClient, convert};
 use super::cache::Cache;
 use super::chain::{Chain, replay_gain};
 use super::decode::{self, Decoder, Stream};
-use super::output::{Heard, Maintained, Output, PREFERRED_RATE, TARGET_QUEUE, Token};
+use super::output::{CHANNELS, Heard, Maintained, Output, PREFERRED_RATE, TARGET_QUEUE, Token};
 use super::queue::{Additions, Entry, Queue, QueueSnapshot, Rewound, local_track};
 use super::source::Http;
 use super::state::{
     EngineEvent, Format, LoadSpec, LocalState, LocalTrack, Notify, Playback, PlayerCommand,
-    RepeatMode,
+    RepeatMode, SleepTimer,
 };
 use super::{EngineConfig, Message};
 
@@ -72,6 +72,10 @@ const PREFETCH_LEAD: Duration = Duration::from_secs(15);
 /// How long to leave a track that would not open ahead of time alone. It
 /// will be tried again at the join, where the interface can say so.
 const PREFETCH_RETRY: Duration = Duration::from_secs(10);
+/// Silence for a stop at the end of a song, beyond what fills the device's
+/// own buffer: the last of the song comes out of the limiter in it, and a
+/// device can hold more than it was asked to.
+const PADDING: Duration = Duration::from_millis(50);
 /// How long a song whose audio stopped arriving waits before it is opened
 /// again, for each try in [`UNPROVEN_WINDOW`] after which no sound came
 /// back. The first try is at once: the stall itself was the wait. A network
@@ -156,6 +160,9 @@ struct Open {
     /// The decoder has no more packets; what is queued is the end of the
     /// track.
     drained: bool,
+    /// Silence is queued behind that end, for a stop there: see
+    /// [`Worker::play_out`].
+    padded: bool,
     /// The track's ReplayGain, or one when it has none or the setting is
     /// off. It belongs to the track rather than to the chain because two
     /// tracks are open at a join and each is played at its own.
@@ -353,6 +360,7 @@ impl Worker {
                 break;
             }
             self.follow();
+            self.sleep_when_due(Instant::now());
             self.maintain();
             self.pick_up();
             // The equalizer's filters and the limiter are designed for the
@@ -579,6 +587,9 @@ impl Worker {
             return false;
         }
         if self.open.back().is_some_and(|open| open.drained) {
+            if self.state.sleep == Some(SleepTimer::SongEnd) {
+                return self.play_out();
+            }
             // The end of the track being decoded. If the next one is
             // already open its sound goes into the same sink behind this
             // one, and there is nothing to hear at the join.
@@ -652,6 +663,47 @@ impl Worker {
                 self.fail(message);
                 true
             }
+        }
+    }
+
+    /// The end of the song a sleep timer waits for. Nothing is joined behind
+    /// it, so what is queued is the last of it. Once that has been heard the
+    /// queue moves on, and the next song opens as it does for a Next pressed
+    /// while paused: at its start, until Play.
+    fn play_out(&mut self) -> bool {
+        if self.open.back().is_some_and(|open| !open.padded) {
+            self.pad();
+            return true;
+        }
+        if !self.output.drained() {
+            return false;
+        }
+        log::info!("the sleep timer stopped playback at the end of the song");
+        self.state.sleep = None;
+        self.state.playback = Playback::Paused;
+        self.advance(false);
+        true
+    }
+
+    /// Queues silence behind the end of the track being decoded. Without it
+    /// a stop there loses the last of the music: the limiter keeps some back
+    /// until more follows, and the device rests with its own buffer unplayed.
+    fn pad(&mut self) {
+        let Some(open) = self.open.back_mut() else {
+            return;
+        };
+        open.padded = true;
+        let Some(rate) = self.output.current_rate() else {
+            return;
+        };
+        let length = self.output.device_buffer() + PADDING;
+        let frames = (length.as_secs_f64() * f64::from(rate)) as usize;
+        let silence = vec![0.0; frames * CHANNELS];
+        let shaped = self.chain.process(&silence, self.state.volume, open.gain);
+        // Counted from before the end, so that no position is past it.
+        let from = open.fed.saturating_sub(length);
+        if let Err(message) = self.output.append(shaped, open.token, from) {
+            self.fail(message);
         }
     }
 
@@ -841,6 +893,7 @@ impl Worker {
             track: local_track(&song),
             fed: Duration::ZERO,
             drained: false,
+            padded: false,
             gain,
             // The queue moves when this is heard, not now.
             seam: Some(seam),
@@ -1062,6 +1115,7 @@ impl Worker {
                 self.state.repeat = repeat;
                 self.publish();
             }
+            PlayerCommand::Sleep(timer) => self.set_sleep(timer),
             PlayerCommand::Load(spec) => self.load(spec),
             // Connect's "play here instead". There is nowhere else.
             PlayerCommand::Activate => {}
@@ -1135,6 +1189,55 @@ impl Worker {
         if self.state.repeat != repeat {
             self.state.repeat = repeat;
             self.publish();
+        }
+    }
+
+    /// Sets the sleep timer, or cancels it with `None`.
+    fn set_sleep(&mut self, timer: Option<SleepTimer>) {
+        // Without a song there is no end of one to wait for.
+        let song = self.queue.current().is_some();
+        self.state.sleep = timer.filter(|timer| song || *timer != SleepTimer::SongEnd);
+        if self.state.sleep == Some(SleepTimer::SongEnd) {
+            self.undo_join();
+        }
+        self.publish();
+    }
+
+    /// Takes the next song back from behind the one being heard, where a
+    /// join has put it for the last half second, so that playback can stop
+    /// between the two. Once the device has begun it, it is the song being
+    /// heard, and [`Worker::follow`] says so next.
+    fn undo_join(&mut self) {
+        self.follow();
+        if self.open.len() > 1 && self.output.take_back(self.open[1].token) {
+            self.open.truncate(1);
+            // It holds the sound of the song taken back.
+            self.chain.reset();
+        }
+    }
+
+    /// Pauses what is playing once a countdown is over. A player that is
+    /// paused or stopped by then stays so, and the timer just ends.
+    fn sleep_when_due(&mut self, now: Instant) {
+        if !matches!(self.state.sleep, Some(SleepTimer::At(at)) if at <= now) {
+            return;
+        }
+        self.state.sleep = None;
+        match self.state.playback {
+            // Loading is a song held after a stall, which Pause keeps so.
+            Playback::Playing | Playback::Loading => {
+                log::info!("the sleep timer paused playback");
+                self.toggle();
+            }
+            Playback::Paused | Playback::Stopped => self.publish(),
+        }
+    }
+
+    /// Another song was chosen by hand, so the end a sleep timer waits for
+    /// does not come. A countdown goes on.
+    fn forget_song_end(&mut self) {
+        if self.state.sleep == Some(SleepTimer::SongEnd) {
+            self.state.sleep = None;
         }
     }
 
@@ -1230,6 +1333,7 @@ impl Worker {
         }
         if manual {
             self.set_repeat(chosen_by_hand(self.state.repeat));
+            self.forget_song_end();
         }
         if !manual && self.state.repeat == RepeatMode::Track && self.queue.current().is_some() {
             self.seek(0);
@@ -1254,6 +1358,7 @@ impl Worker {
         self.set_repeat(repeat);
         match rewound {
             Rewound::Moved => {
+                self.forget_song_end();
                 self.publish_queue();
                 self.start(self.state.playback != Playback::Paused, 0);
             }
@@ -1267,6 +1372,7 @@ impl Worker {
             return;
         }
         self.set_repeat(chosen_by_hand(self.state.repeat));
+        self.forget_song_end();
         let play = self.state.playback != Playback::Paused;
         self.publish_queue();
         self.start(play, 0);
@@ -1307,6 +1413,11 @@ impl Worker {
             spec.repeat
                 .unwrap_or_else(|| chosen_by_hand(self.state.repeat)),
         );
+        // A restore is no other song: it is how Play tries one that failed
+        // again.
+        if !spec.is_restore() {
+            self.forget_song_end();
+        }
         let entries = match self.expand(&spec) {
             Ok(entries) => entries,
             Err(message) => return self.fail(message),
@@ -1456,6 +1567,7 @@ impl Worker {
             track: local_track(&song),
             fed: from,
             drained: false,
+            padded: false,
             gain,
             // Whatever the queue does, it has done already: a command is
             // what brought us here.
@@ -1975,40 +2087,55 @@ mod tests {
             },
             fed: Duration::ZERO,
             drained: false,
+            padded: false,
             gain: 1.0,
             seam: None,
         }
     }
 
-    /// A worker playing the first of two songs through a device of the
-    /// test's own, with 200 ms of it heard and all that fits queued. The
-    /// second is open for the join. Both are at 44.1 kHz, as the device is,
-    /// and the first lasts `ms` milliseconds.
-    fn playing(ms: u32) -> (Worker, fake::Device, tokio::runtime::Runtime) {
-        let (mut worker, runtime) = idle_worker();
-        let device = fake::Device::under(&mut worker.output, 44_100);
-        let song = |id: &str| Child {
+    /// The levels the songs of these tests sound at.
+    const A: f32 = 0.25;
+    const B: f32 = 0.5;
+
+    fn song(id: &str) -> Child {
+        Child {
             id: id.into(),
             ..Child::default()
-        };
-        let list = vec![Entry::known(song("a")), Entry::known(song("b"))];
+        }
+    }
+
+    /// The song `id`, `ms` milliseconds of `level`, opened ahead of time.
+    fn ready(id: &str, ms: u32, level: f32, seam: Seam) -> Option<Prefetch> {
+        let level = (level * 32_768.0) as i16;
+        Some(Prefetch::Ready(Box::new(Ready {
+            id: id.into(),
+            song: song(id),
+            decoder: super::super::decode::format_tests::steady(ms, level),
+            seam,
+        })))
+    }
+
+    /// A worker about to play the first of `songs` at full volume, `ms`
+    /// milliseconds of it, through a device of the test's own. Everything
+    /// is at 44.1 kHz.
+    fn starting(songs: &[&str], ms: u32) -> (Worker, fake::Device, tokio::runtime::Runtime) {
+        let (mut worker, runtime) = idle_worker();
+        let device = fake::Device::under(&mut worker.output, 44_100);
+        worker.handle(PlayerCommand::Volume(u16::MAX));
+        let list = songs.iter().map(|id| Entry::known(song(id))).collect();
         worker.queue.load(None, list, 0);
-        let decoder = |ms| super::super::decode::format_tests::lasting(ms, 44_100, 44_100, None);
-        worker.prefetch = Some(Prefetch::Ready(Box::new(Ready {
-            id: "a".into(),
-            song: song("a"),
-            decoder: decoder(ms),
-            seam: Seam::Advance,
-        })));
+        worker.prefetch = ready(songs[0], ms, A, Seam::Advance);
         worker.start(true, 0);
+        (worker, device, runtime)
+    }
+
+    /// The same with two songs, 200 ms of the first heard and all that fits
+    /// queued. The second is open for the join.
+    fn playing(ms: u32) -> (Worker, fake::Device, tokio::runtime::Runtime) {
+        let (mut worker, device, runtime) = starting(&["a", "b"], ms);
         while worker.pump() {}
         device.play(Duration::from_millis(200));
-        worker.prefetch = Some(Prefetch::Ready(Box::new(Ready {
-            id: "b".into(),
-            song: song("b"),
-            decoder: decoder(1_000),
-            seam: Seam::Advance,
-        })));
+        worker.prefetch = ready("b", 1_000, B, Seam::Advance);
         (worker, device, runtime)
     }
 
@@ -2117,6 +2244,278 @@ mod tests {
         let asked = worker.open[0].decoder.requests();
         assert_eq!(asked, requests, "it starts where it was opened");
         assert!(worker.pump());
+    }
+
+    const SONG_END: PlayerCommand = PlayerCommand::Sleep(Some(SleepTimer::SongEnd));
+
+    /// Runs the engine and its device, ten milliseconds at a time, until
+    /// playback is no longer `playback`, and answers with what was heard, a
+    /// sample for each frame.
+    fn listen_while(worker: &mut Worker, device: &fake::Device, playback: Playback) -> Vec<f32> {
+        let mut heard = Vec::new();
+        for _ in 0..1_000 {
+            worker.follow();
+            worker.maintain();
+            while worker.pump() {}
+            if worker.state.playback != playback {
+                return heard;
+            }
+            let played = device.play(Duration::from_millis(10));
+            heard.extend(played.into_iter().step_by(CHANNELS));
+        }
+        panic!("ten seconds on, it still is: {:?}", worker.state);
+    }
+
+    /// How many frames at `level` there are in what was heard: one song's,
+    /// without the silence, the other song and a fade.
+    fn frames(heard: &[f32], level: f32) -> usize {
+        let near = |sample: &&f32| (**sample - level).abs() < 0.001;
+        heard.iter().filter(near).count()
+    }
+
+    /// What waits for Play: `track`, at its start, with the timer done.
+    fn assert_waits_on(worker: &Worker, track: &str) {
+        assert_eq!(playing_at(worker), (Playback::Paused, track, 0, false));
+        assert_eq!(worker.state.sleep, None);
+        assert_eq!(worker.open.len(), 1);
+        assert_eq!(worker.open[0].fed, Duration::ZERO, "none of it is decoded");
+        let current = worker.queue.snapshot().current.expect("a song");
+        assert_eq!(current.uri, track, "its row has left the queue");
+    }
+
+    /// The end of a song as a sleep timer: all of the song is heard, down to
+    /// what the limiter holds back, and nothing of the next. The device goes
+    /// on until its own buffer has played out too. The next song then waits
+    /// at its start, and Play carries on with it.
+    #[test]
+    fn a_sleep_timer_stops_between_two_songs() {
+        let (mut worker, device, _runtime) = starting(&["a", "b"], 600);
+        worker.prefetch = ready("b", 1_000, B, Seam::Advance);
+        worker.handle(SONG_END);
+        assert_eq!(worker.state.sleep, Some(SleepTimer::SongEnd));
+        let heard = listen_while(&mut worker, &device, Playback::Playing);
+        let sounding = heard.iter().filter(|sample| **sample != 0.0).count();
+        assert_eq!(sounding, 44_100 * 6 / 10, "every frame of the song");
+        assert!(heard.iter().all(|sample| *sample < A + 0.001), "no other");
+        let after = heard.iter().rev().take_while(|sample| **sample == 0.0);
+        let buffer = worker.output.device_buffer().as_millis() as usize;
+        assert!(after.count() >= 44_100 * buffer / 1_000);
+        assert_waits_on(&worker, "sonic:track:b");
+
+        worker.handle(PlayerCommand::Toggle);
+        let heard = listen_while(&mut worker, &device, Playback::Playing);
+        assert!(frames(&heard, B) > 44_100 * 9 / 10, "the next song plays");
+        assert_eq!(worker.state.playback, Playback::Stopped, "to its end");
+    }
+
+    /// For the last half second of a song the next one is in the sink behind
+    /// it. A timer set then takes it back, and it still stops between them:
+    /// the song plays on without a gap or a repeat, but for the hundredth of
+    /// a second that the limiter had put into the song taken back.
+    #[test]
+    fn a_sleep_timer_set_after_the_join_stops_there_too() {
+        let (mut worker, device, _runtime) = starting(&["a", "b"], 400);
+        worker.prefetch = ready("b", 1_000, B, Seam::Advance);
+        while worker.pump() {}
+        let mut heard = device.play(Duration::from_millis(200));
+        heard = heard.into_iter().step_by(CHANNELS).collect();
+        while worker.pump() {}
+        assert_eq!(worker.open.len(), 2, "the next song is joined");
+        assert!(worker.open[1].fed > Duration::ZERO, "and queued");
+        worker.handle(SONG_END);
+        // Opened ahead of time again, as the loop does.
+        worker.prefetch = ready("b", 1_000, B, Seam::Advance);
+        heard.extend(listen_while(&mut worker, &device, Playback::Playing));
+        assert!(heard.iter().all(|sample| *sample < A + 0.001));
+        let song: Vec<_> = (heard.iter())
+            .skip_while(|sample| **sample == 0.0)
+            .take_while(|sample| **sample != 0.0)
+            .collect();
+        let sounding = heard.iter().filter(|sample| **sample != 0.0).count();
+        assert_eq!(song.len(), sounding, "in one piece");
+        let lost = 44_100 * 4 / 10 - sounding;
+        assert!(lost < 44_100 / 100, "{lost} frames lost");
+        assert_waits_on(&worker, "sonic:track:b");
+    }
+
+    /// Cancelled again before the song is over, the next one follows after
+    /// all, from its start and only once.
+    #[test]
+    fn a_cancelled_stop_lets_the_next_song_follow() {
+        let (mut worker, device, _runtime) = playing(400);
+        while worker.pump() {}
+        worker.handle(SONG_END);
+        worker.handle(PlayerCommand::Sleep(None));
+        worker.prefetch = ready("b", 1_000, B, Seam::Advance);
+        let heard = listen_while(&mut worker, &device, Playback::Playing);
+        // The limiter still holds the end of the last song in a list.
+        let next = frames(&heard, B) * 1_000 / 44_100;
+        assert!((990..=1_000).contains(&next), "{next} ms of the next song");
+        assert_eq!(worker.state.playback, Playback::Stopped);
+    }
+
+    /// Set once the next song has begun, it is that song's end it waits for.
+    #[test]
+    fn a_sleep_timer_waits_for_the_song_being_heard() {
+        let (mut worker, device, _runtime) = playing(400);
+        while worker.pump() {}
+        device.play(Duration::from_millis(300));
+        worker.handle(SONG_END);
+        let track = worker.state.track.as_ref().expect("a song");
+        assert_eq!(track.uri, "sonic:track:b");
+        assert_eq!(worker.state.sleep, Some(SleepTimer::SongEnd));
+        let heard = listen_while(&mut worker, &device, Playback::Playing);
+        assert!(frames(&heard, B) > 44_100 * 8 / 10, "it plays to its end");
+        assert_eq!(worker.state.playback, Playback::Stopped);
+        assert_eq!(worker.state.sleep, None);
+    }
+
+    /// The end of a list with nothing repeating is the end it always is, and
+    /// under Repeat One the song waits at its own start.
+    #[test]
+    fn a_sleep_timer_at_the_end_of_a_list_or_of_a_repeated_song() {
+        let (mut worker, device, _runtime) = starting(&["a"], 300);
+        worker.handle(SONG_END);
+        let heard = listen_while(&mut worker, &device, Playback::Playing);
+        assert!(frames(&heard, A) > 44_100 * 2 / 10);
+        assert_eq!(worker.state.playback, Playback::Stopped);
+        assert_eq!(worker.state.sleep, None);
+        assert_eq!(worker.queue.current(), None, "wound back");
+
+        let (mut worker, device, _runtime) = starting(&["a", "b"], 300);
+        worker.handle(PlayerCommand::Repeat(RepeatMode::Track));
+        worker.prefetch = ready("a", 300, A, Seam::Again);
+        worker.handle(SONG_END);
+        let started = worker.state.track_sequence;
+        listen_while(&mut worker, &device, Playback::Playing);
+        assert_waits_on(&worker, "sonic:track:a");
+        assert_eq!(worker.state.track_sequence, started + 1, "another play");
+        assert_eq!(worker.state.repeat, RepeatMode::Track);
+    }
+
+    /// Pause, a seek, a Previous that restarts the song and a Play after it
+    /// failed leave the end to wait for where it is. Another song chosen by
+    /// hand does not, and without a song there is none. A countdown goes on
+    /// through it all.
+    #[test]
+    fn choosing_another_song_cancels_a_stop_at_the_end_of_this_one() {
+        let load = |uri: &str, repeat| {
+            PlayerCommand::Load(LoadSpec {
+                uris: vec![uri.into()],
+                play: true,
+                repeat,
+                ..LoadSpec::default()
+            })
+        };
+        let countdown = SleepTimer::At(Instant::now() + Duration::from_secs(300));
+        for (command, keeps) in [
+            (PlayerCommand::Toggle, true),
+            (PlayerCommand::Seek(1_000), true),
+            (PlayerCommand::Previous, true),
+            (PlayerCommand::Shuffle(true), true),
+            (load("sonic:track:a", Some(RepeatMode::Off)), true),
+            (PlayerCommand::Next, false),
+            (PlayerCommand::PlayQueued(0), false),
+            (load("sonic:track:c", None), false),
+        ] {
+            for timer in [SleepTimer::SongEnd, countdown] {
+                let (mut worker, _device, _runtime) = playing(2_000);
+                worker.handle(PlayerCommand::Sleep(Some(timer)));
+                worker.handle(command.clone());
+                let kept = keeps || timer == countdown;
+                let shown = worker.shared.lock().unwrap().sleep;
+                assert_eq!(shown, kept.then_some(timer), "{command:?}");
+            }
+        }
+
+        // Previous early in the second song goes back to the first.
+        let (mut worker, _device, _runtime) = playing(2_000);
+        worker.handle(PlayerCommand::Next);
+        worker.handle(SONG_END);
+        worker.handle(PlayerCommand::Previous);
+        let current = worker.queue.current().map(|entry| entry.id.as_str());
+        assert_eq!((current, worker.state.sleep), (Some("a"), None));
+
+        let (mut idle, _runtime) = idle_worker();
+        idle.handle(SONG_END);
+        assert_eq!(idle.state.sleep, None);
+    }
+
+    /// A countdown pauses what is playing where it has got to, once.
+    #[test]
+    fn a_countdown_pauses_what_is_playing() {
+        let (mut worker, _device, _runtime) = playing(2_000);
+        let now = Instant::now();
+        let end = now + Duration::from_secs(300);
+        worker.handle(PlayerCommand::Sleep(Some(SleepTimer::At(end))));
+        worker.sleep_when_due(end - Duration::from_millis(1));
+        assert_eq!(worker.state.playback, Playback::Playing);
+        assert_eq!(worker.state.sleep, Some(SleepTimer::At(end)));
+
+        worker.sleep_when_due(end);
+        let (playback, track, place, moves) = playing_at(&worker);
+        assert_eq!((playback, track), (Playback::Paused, "sonic:track:a"));
+        assert!((150..=200).contains(&place) && !moves, "{place} ms");
+        assert_eq!(worker.shared.lock().unwrap().sleep, None);
+
+        worker.handle(PlayerCommand::Toggle);
+        worker.sleep_when_due(end + Duration::from_secs(300));
+        assert_eq!(worker.state.playback, Playback::Playing);
+    }
+
+    /// A countdown that ends while nothing plays just ends: a paused player
+    /// is not started, nor a list that is over. A song held after a stall
+    /// was to play on, so that one is paused like any other.
+    #[test]
+    fn a_countdown_that_ends_in_silence_starts_nothing() {
+        let end = Instant::now();
+        let due = PlayerCommand::Sleep(Some(SleepTimer::At(end)));
+        let ends = |worker: &mut Worker| {
+            worker.handle(due.clone());
+            worker.sleep_when_due(end);
+            assert_eq!(worker.shared.lock().unwrap().sleep, None);
+            worker.state.playback
+        };
+        let (mut worker, _device, _runtime) = playing(2_000);
+        worker.handle(PlayerCommand::Toggle);
+        assert_eq!(ends(&mut worker), Playback::Paused);
+        worker.finish();
+        assert_eq!(ends(&mut worker), Playback::Stopped);
+
+        worker.hold(&anyhow::anyhow!("the audio stream stopped"), true, 61_000);
+        assert_eq!(ends(&mut worker), Playback::Paused);
+        assert!(worker.hold.is_some_and(|hold| !hold.play), "it stays held");
+    }
+
+    /// The loop itself ends a countdown, with nothing else to wake it.
+    #[test]
+    fn the_engine_ends_a_countdown_by_itself() {
+        let (mut worker, _device, _runtime) = playing(2_000);
+        let paused: Arc<Mutex<Vec<LocalState>>> = Arc::default();
+        let seen = Arc::clone(&paused);
+        let stop = worker.replies.clone();
+        worker.notify = Arc::new(move |event| {
+            if let EngineEvent::State(state) = event
+                && state.playback == Playback::Paused
+            {
+                seen.lock().unwrap().push(state);
+                let _ = stop.send(Message::Shutdown);
+            }
+        });
+        // Ends the loop of an engine that never pauses.
+        let give_up = worker.replies.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(10));
+            let _ = give_up.send(Message::Shutdown);
+        });
+        let end = Instant::now() + Duration::from_millis(100);
+        let timer = PlayerCommand::Sleep(Some(SleepTimer::At(end)));
+        worker.replies.send(Message::Command(timer)).unwrap();
+        worker.run();
+        assert!(Instant::now() >= end);
+        let paused = paused.lock().unwrap();
+        assert_eq!(paused.len(), 1);
+        assert_eq!(paused[0].sleep, None);
     }
 
     /// The song and the rate of the format the interface is shown.

@@ -1380,13 +1380,19 @@ impl Worker {
             engine.shutdown();
         }
         self.start_engine();
-        let (Some(engine), Some(spec)) = (self.engine.as_ref(), carried) else {
+        let Some(engine) = self.engine.as_ref() else {
             return;
         };
         // Shuffle and repeat travel with the load: a load without its repeat
-        // mode is a song chosen by hand, which ends Repeat One.
-        if let Err(error) = engine.command(PlayerCommand::Load(spec)) {
-            log::warn!("unable to pick playback up again: {error}");
+        // mode is a song chosen by hand, which ends Repeat One. The sleep
+        // timer follows, once there is a song whose end it can wait for.
+        let load = carried.map(PlayerCommand::Load);
+        let timer = before.and_then(|state| state.sleep);
+        let timer = timer.map(|timer| PlayerCommand::Sleep(Some(timer)));
+        for command in load.into_iter().chain(timer) {
+            if let Err(error) = engine.command(command) {
+                log::warn!("unable to pick playback up again: {error}");
+            }
         }
     }
 
@@ -2511,6 +2517,32 @@ mod tests {
         wait.recv_timeout(Duration::from_secs(20))
             .expect("the worker still runs after its backend was dropped");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Changing the output device or the normalisation switch replaces the
+    /// engine, and a sleep timer set on the old one runs on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_replaced_engine_hands_its_sleep_timer_on() {
+        use crate::engine::SleepTimer;
+        let (mut worker, _events) = worker("engine-sleep-timer", "http://127.0.0.1:9");
+        worker.start_engine();
+        let old = worker.engine.clone().expect("an engine");
+        let end = std::time::Instant::now() + Duration::from_secs(600);
+        let timer = Some(SleepTimer::At(end));
+        old.command(PlayerCommand::Sleep(timer)).unwrap();
+        let runs_on = |engine: &Engine| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while engine.state().sleep != timer {
+                assert!(std::time::Instant::now() < deadline, "no timer");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        runs_on(&old);
+        worker.restart_engine();
+        let new = worker.take_engine().expect("another engine");
+        assert!(!Arc::ptr_eq(&old, &new));
+        runs_on(&new);
+        new.shutdown();
     }
 
     fn playing(uri: &str, position_ms: u32) -> LocalState {

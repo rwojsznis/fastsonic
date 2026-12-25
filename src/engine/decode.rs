@@ -830,6 +830,11 @@ pub(crate) mod stall_tests {
 
     /// Stereo 16-bit PCM in a WAV at `rate`, `frames` long.
     pub(crate) fn wav(frames: usize, rate: u32) -> Vec<u8> {
+        wav_of(frames, rate, |frame| ((frame % 100) as i16 - 50) * 300)
+    }
+
+    /// The same, with `sample` in both channels of each frame.
+    pub(crate) fn wav_of(frames: usize, rate: u32, sample: impl Fn(usize) -> i16) -> Vec<u8> {
         let data = (frames * 4) as u32;
         let mut file = Vec::with_capacity(44 + data as usize);
         file.extend_from_slice(b"RIFF");
@@ -844,8 +849,7 @@ pub(crate) mod stall_tests {
         file.extend_from_slice(&16_u16.to_le_bytes());
         file.extend_from_slice(b"data");
         file.extend_from_slice(&data.to_le_bytes());
-        for frame in 0..frames {
-            let sample = ((frame % 100) as i16 - 50) * 300;
+        for sample in (0..frames).map(sample) {
             file.extend_from_slice(&sample.to_le_bytes());
             file.extend_from_slice(&sample.to_le_bytes());
         }
@@ -937,19 +941,24 @@ pub(crate) mod stall_tests {
 pub(crate) mod format_tests {
     use super::*;
 
-    use super::stall_tests::wav;
+    use super::stall_tests::{wav, wav_of};
     use crate::engine::source::tests::{Server, Silence, http};
 
     /// A tenth of a second of WAV at `rate`, served whole and opened for
     /// an output at `out_rate`. The server calls it 1411 kbps and says it
     /// is `size` bytes long, or as long as it is.
     pub(crate) fn served(rate: u32, out_rate: u32, size: Option<u64>) -> Decoder {
-        lasting(100, rate, out_rate, size)
+        opened(wav(rate as usize / 10, rate), out_rate, size)
     }
 
-    /// The same, `ms` milliseconds long.
-    pub(crate) fn lasting(ms: u32, rate: u32, out_rate: u32, size: Option<u64>) -> Decoder {
-        let file = wav(rate as usize * ms as usize / 1_000, rate);
+    /// `ms` milliseconds of one steady `level`, which tells the song from
+    /// another when it is played. At 44.1 kHz, for an output that is too.
+    pub(crate) fn steady(ms: u32, level: i16) -> Decoder {
+        let file = wav_of(44_100 * ms as usize / 1_000, 44_100, |_| level);
+        opened(file, 44_100, None)
+    }
+
+    fn opened(file: Vec<u8>, out_rate: u32, size: Option<u64>) -> Decoder {
         let server = Server::new(file.clone(), Silence::Never);
         let stream = Stream {
             url: server.url.clone(),
