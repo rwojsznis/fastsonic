@@ -105,15 +105,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     .layout(Layout::right_to_left(Align::Center)),
             );
             let transport_right = center.center().x + transport_width() / 2.0;
-            let badge = extras(app, &mut right_ui, now.as_ref(), transport_right);
+            extras(app, &mut right_ui, now.as_ref(), transport_right);
             // An open tooltip stays while the pointer is inside its widget's
             // rect, and this one spans the bar: offer it only while the empty
-            // space itself is hovered, not the controls over it. The format
-            // badge takes no clicks, so egui also calls the space behind it
-            // hovered; its own tooltip is the one to show there.
+            // space itself is hovered, not the controls over it.
             if let Some(empty) = empty
                 && empty.hovered()
-                && !badge.is_some_and(|badge| badge.hovered())
             {
                 empty.on_hover_text_at_pointer("Click to change the visualizer");
             }
@@ -501,7 +498,24 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
     let heart_width = 42.0;
     let text_left = cover_rect.right() + 12.0;
     let text_width = (region.right() - text_left - heart_width).max(40.0);
-    let text_rect = Rect::from_min_size(pos2(text_left, cy - 18.0), vec2(text_width, 36.0));
+    // The format the engine decodes the song from has a line of its own under
+    // the artist; without one the two lines stay centred. The engine knows it
+    // once the song has opened, so a song still opening keeps the line's room
+    // and its words stay where they are when the format arrives.
+    let format = app
+        .local
+        .format
+        .as_ref()
+        .filter(|format| format.uri == now.uri);
+    let text_height = if format.is_some() || now.loading {
+        53.0
+    } else {
+        36.0
+    };
+    let text_rect = Rect::from_min_size(
+        pos2(text_left, cy - text_height / 2.0),
+        vec2(text_width, text_height),
+    );
     let mut text_ui = ui.new_child(
         UiBuilder::new()
             .max_rect(text_rect)
@@ -546,6 +560,21 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
             }
             responses.push(response);
         }
+    });
+    let format_width = format.map_or(0.0, |format| {
+        let colour = if format.lossless() {
+            palette.accent
+        } else {
+            palette.secondary
+        };
+        // It takes the pointer as the other lines do, so the visualizer
+        // behind it is not hovered and keeps its own tooltip away.
+        let response = theme::text(&mut text_ui, format.label(), theme::medium(12.0), colour)
+            .interact(drag_sense)
+            .on_hover_text(format_detail(format));
+        let width = response.rect.width();
+        responses.push(response);
+        width
     });
     if responses
         .iter()
@@ -595,7 +624,8 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
                 theme::regular(12.0),
                 palette.secondary,
             );
-            title.size().x.max(subtitle.size().x).min(text_width)
+            let widest = title.size().x.max(subtitle.size().x).max(format_width);
+            widest.min(text_width)
         };
         let heart_x = (text_left + natural + 21.0).min(region.right() - 21.0);
         let heart_rect = Rect::from_center_size(pos2(heart_x, cy), Vec2::splat(30.0));
@@ -908,14 +938,8 @@ fn full_screen_button_fits(room: f32) -> bool {
     room >= EXTRAS_WIDTH + 18.0 + theme::ICON_BUTTON_PAD + 6.0 + TRANSPORT_GAP
 }
 
-/// The controls at the bar's right end. Gives the format badge, which has a
-/// tooltip but takes no clicks, when it is drawn.
-fn extras(
-    app: &mut App,
-    ui: &mut egui::Ui,
-    now: Option<&NowPlaying>,
-    transport_right: f32,
-) -> Option<egui::Response> {
+/// The controls at the bar's right end.
+fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_right: f32) {
     let palette = app.palette;
     ui.spacing_mut().item_spacing.x = 6.0;
     let volume = now
@@ -1022,83 +1046,34 @@ fn extras(
     {
         app.actions.push(Action::ToggleLyricsPanel);
     }
-    if !listeners_button(app, ui, transport_right) {
-        return None;
-    }
-    format_badge(app, ui, now, transport_right)
+    listeners_button(app, ui, transport_right);
 }
 
-/// Listening activity, the first button to go in a narrow window after the
-/// format badge, so it never crowds the transport. Whether it is shown.
-fn listeners_button(app: &mut App, ui: &mut egui::Ui, transport_right: f32) -> bool {
+/// Listening activity, the first button to go in a narrow window, so it
+/// never crowds the transport.
+fn listeners_button(app: &mut App, ui: &mut egui::Ui, transport_right: f32) {
     let palette = app.palette;
     let left = ui.min_rect().left() - ui.spacing().item_spacing.x - (18.0 + theme::ICON_BUTTON_PAD);
-    if left - transport_right < TRANSPORT_GAP {
-        return false;
-    }
-    if theme::icon_button(
-        ui,
-        Icon::Users,
-        18.0,
-        if app.show_listeners_panel {
-            palette.accent
-        } else {
-            palette.secondary
-        },
-        palette.text,
-        crate::ui::listeners::TITLE,
-    )
-    .clicked()
+    if left - transport_right >= TRANSPORT_GAP
+        && theme::icon_button(
+            ui,
+            Icon::Users,
+            18.0,
+            if app.show_listeners_panel {
+                palette.accent
+            } else {
+                palette.secondary
+            },
+            palette.text,
+            crate::ui::listeners::TITLE,
+        )
+        .clicked()
     {
         app.actions.push(Action::ToggleListenersPanel);
     }
-    true
 }
 
-/// The format the engine decodes the song loaded here from, outlined in
-/// the accent colour when it is lossless. It is the first thing on the
-/// right to give way in a narrow window.
-fn format_badge(
-    app: &App,
-    ui: &mut egui::Ui,
-    now: Option<&NowPlaying>,
-    transport_right: f32,
-) -> Option<egui::Response> {
-    let format = app
-        .local
-        .format
-        .as_ref()
-        .filter(|format| now.is_some_and(|now| now.uri == format.uri))?;
-    let palette = app.palette;
-    let colour = if format.lossless() {
-        palette.accent
-    } else {
-        palette.secondary
-    };
-    let label = format.label();
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.clone(), theme::semibold(12.0), colour);
-    let padding = vec2(6.0, 2.0);
-    let size = galley.size() + padding * 2.0;
-    let left = ui.min_rect().left() - ui.spacing().item_spacing.x - size.x;
-    if left - transport_right < TRANSPORT_GAP {
-        return None;
-    }
-    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
-    let painter = ui.painter();
-    painter.rect_stroke(
-        rect,
-        4.0,
-        egui::Stroke::new(1.0, colour),
-        egui::StrokeKind::Inside,
-    );
-    painter.galley(rect.min + padding, galley, colour);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &label));
-    Some(response.on_hover_text(format_detail(format)))
-}
-
-/// What the badge's tooltip lists, leaving out what the engine does not
+/// What the format's tooltip lists, leaving out what the engine does not
 /// know.
 fn format_detail(format: &Format) -> String {
     let mut lines = vec![if format.lossless() {
@@ -1310,7 +1285,7 @@ mod player_bar_tint_tests {
         assert!(!full_screen_button_fits(200.0));
     }
 
-    /// The badge's tooltip lists what is known and leaves out the rest.
+    /// The format's tooltip lists what is known and leaves out the rest.
     #[test]
     fn the_format_tooltip_leaves_out_what_is_not_known() {
         let flac = Format {

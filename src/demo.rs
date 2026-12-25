@@ -2844,12 +2844,11 @@ mod tests {
         app.backend.shutdown();
     }
 
-    /// Over the format badge only the badge's own tooltip shows. The badge
-    /// takes no clicks, so egui calls the empty space behind it hovered as
-    /// well, and its tooltip used to cover the badge's.
+    /// The format sits under the artist, and only its own tooltip shows over
+    /// it: the one of the visualizer behind it used to cover it.
     #[test]
-    fn the_format_badge_shows_its_own_tooltip() {
-        let (ctx, mut app) = accessible_app("player-bar-badge-tooltip");
+    fn the_format_sits_under_the_artist_with_its_own_tooltip() {
+        let (ctx, mut app) = accessible_app("player-bar-format-tooltip");
         ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
         let mut time = 0.0;
         let mut draw = |app: &mut App, pos: egui::Pos2| {
@@ -2881,18 +2880,29 @@ mod tests {
         }
         let found = draw(&mut app, empty);
         assert!(shows(&found, tip), "{found:?}");
-        let badge = found
-            .iter()
-            .find(|(text, _)| text.starts_with("FLAC"))
-            .unwrap_or_else(|| panic!("the format badge is drawn: {found:?}"))
-            .1
-            .center();
+        let now = app.now_playing().unwrap();
+        let line = |words: &str| {
+            found
+                .iter()
+                .find(|(text, _)| text.starts_with(words))
+                .unwrap_or_else(|| panic!("{words} is drawn: {found:?}"))
+                .1
+        };
+        let artist = line(&now.artists[0].name);
+        let format = line("FLAC");
+        assert!(
+            format.top() >= artist.bottom() - 1.0,
+            "{format:?} {artist:?}"
+        );
+        assert!((format.left() - artist.left()).abs() < 1.0);
+        let bar = 800.0 - crate::theme::PLAYER_BAR_HEIGHT;
+        assert!(line(&now.title).top() > bar && format.bottom() < 800.0);
 
-        // On the badge, the badge explains itself, and only itself.
+        // On the format, the format explains itself, and only itself.
         for _ in 0..3 {
-            draw(&mut app, badge);
+            draw(&mut app, format.center());
         }
-        let found = draw(&mut app, badge);
+        let found = draw(&mut app, format.center());
         assert!(shows(&found, "Sample rate"), "{found:?}");
         assert!(!shows(&found, tip), "{found:?}");
         app.backend.shutdown();
@@ -9843,14 +9853,13 @@ mod tests {
         app.backend.shutdown();
     }
 
-    /// The player bar's badge names the format the engine reports for the
-    /// song playing, between Listening activity and Repeat. It is the first
-    /// thing to give way as the window narrows, and a format the engine
-    /// holds for another song is never drawn under this one.
+    /// The format the engine reports for the song playing shows under its
+    /// artist at every window width, clear of the heart and the transport,
+    /// and a format it holds for another song is never drawn under this one.
     #[test]
-    fn the_format_badge_gives_way_first_in_a_narrow_window() {
-        let (ctx, mut app) = accessible_app("format-badge");
-        let badge = |tree: &egui::accesskit::TreeUpdate| {
+    fn the_songs_format_shows_in_a_narrow_window_too() {
+        let (ctx, mut app) = accessible_app("format-line");
+        let format = |tree: &egui::accesskit::TreeUpdate| {
             tree.nodes.iter().find_map(|(_, node)| {
                 (node.role() == egui::accesskit::Role::Label
                     && node.value() == Some("FLAC 24/44.1"))
@@ -9858,43 +9867,45 @@ mod tests {
                 .flatten()
             })
         };
-        let mut badge_from = None;
-        let mut people_from = None;
-        for width in (760..=1600).step_by(8) {
+        for width in (760..=1600).step_by(40) {
             let width = width as f32;
             listeners_frame(&ctx, &mut app, width, vec![]);
             let tree = listeners_frame(&ctx, &mut app, width, vec![]);
-            let repeat = button_bounds(&tree, "Repeat").expect("Repeat");
-            let people = button_bounds(&tree, "Listening activity");
-            if people.is_some() {
-                people_from.get_or_insert(width);
-            }
-            if let Some(shown) = badge(&tree) {
-                badge_from.get_or_insert(width);
-                let people = people.expect("Listening activity outlasts the badge");
-                assert!(shown.y0 > 700.0, "in the player bar at {width}");
-                assert!(
-                    shown.x1 <= people.x0,
-                    "before Listening activity at {width}"
-                );
-                assert!(shown.x0 - repeat.x1 >= 10.0, "clear of Repeat at {width}");
-            } else {
-                assert!(badge_from.is_none(), "it stays once shown, gone at {width}");
-            }
+            let shown = format(&tree).unwrap_or_else(|| panic!("no format at {width}"));
+            let heart = button_bounds(&tree, "Add to playlist").expect("the heart");
+            let previous = button_bounds(&tree, "Previous").expect("Previous");
+            assert!(shown.y0 > 700.0, "in the player bar at {width}");
+            assert!(shown.x1 <= heart.x0, "beside the heart at {width}");
+            assert!(heart.x1 <= previous.x0, "clear of the transport at {width}");
         }
-        assert!(
-            badge_from.is_some_and(
-                |badge| people_from.is_some_and(|people| badge > people) && badge <= 1280.0
-            ),
-            "the badge from {badge_from:?}, Listening activity from {people_from:?}"
-        );
 
         if let Some(format) = &mut app.local.format {
             format.uri = "sonic:track:another".into();
         }
         listeners_frame(&ctx, &mut app, 1280.0, vec![]);
         let tree = listeners_frame(&ctx, &mut app, 1280.0, vec![]);
-        assert!(badge(&tree).is_none(), "another song's format");
+        assert!(format(&tree).is_none(), "another song's format");
+        app.backend.shutdown();
+    }
+
+    /// A song still opening has no format yet. Its title waits where it will
+    /// be once it has one, so skipping to it does not move the words twice;
+    /// with no format to come, the title and artist sit centred.
+    #[test]
+    fn a_song_still_opening_keeps_room_for_its_format() {
+        let (ctx, mut app) = accessible_app("format-room");
+        let title = app.now_playing().expect("the demo plays a song").title;
+        let top = |app: &mut App| {
+            let text = view_frame(&ctx, app, vec![], crate::ui::player_bar::show);
+            let title = text.iter().find(|(text, _)| *text == title);
+            title.expect("the title is drawn").1.top()
+        };
+        let playing = top(&mut app);
+        app.local.format = None;
+        app.local.playback = Playback::Loading;
+        assert_eq!(top(&mut app), playing, "still opening");
+        app.local.playback = Playback::Paused;
+        assert_eq!(top(&mut app), playing + 8.5, "centred without a format");
         app.backend.shutdown();
     }
 }

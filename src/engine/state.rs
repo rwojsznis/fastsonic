@@ -92,9 +92,9 @@ impl LocalTrack {
     }
 }
 
-/// What the engine decodes for the song being heard, as the player bar's
-/// badge draws it. Anything but the codec may be unknown, and is then left
-/// out rather than guessed.
+/// What the engine decodes for the song being heard, as the player bar shows
+/// it under the artist. Anything but the codec may be unknown, and is then
+/// left out rather than guessed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Format {
     /// The song this describes, so a format is never drawn under another.

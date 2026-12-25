@@ -288,7 +288,7 @@ that follows on by itself, gaplessly, and Pause and Play keep the music
 continuous. The visualizers still follow the post-equalizer, pre-volume
 signal, so transport and volume changes do not move the picture.
 
-The outlined badge beside the people button names the format of the song
+The line under the artist in the player bar names the format of the song
 playing or paused: the codec with its bit depth and sample rate in kHz for a
 lossless file, such as `FLAC 24/44.1`, or with its bitrate for a lossy one,
 such as `MP3 320` or `Opus 128`. Lossless shows in the accent colour. Point at
@@ -298,10 +298,9 @@ known is left out. The codec, the sample rate and, where the file states it,
 the bit depth come from the stream as it is decoded. The bitrate, and a bit
 depth the file does not state, are what the server read from the file, shown
 only while the stream is that file: a server that transcodes on its own sends
-something else, and the badge then names what arrives, with its sample rate
-in place of a bitrate. The badge appears once the song has opened, changes at
-a gapless join when the next song is heard, and is the first thing in the
-player bar to give way in a narrow window.
+something else, and the line then names what arrives, with its sample rate
+in place of a bitrate. The line appears once the song has opened and changes
+at a gapless join when the next song is heard.
 
 Settings → Appearance → **Player bar visualizer** offers a spectrum or waveform
 behind the controls. With **Colour from album art** on, it sweeps from bass to
