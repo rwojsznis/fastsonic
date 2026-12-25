@@ -5,3 +5,9 @@ rustflags = ["-C", "target-feature=+crt-static"]
 
 [target.aarch64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# The macOS release packaging/macos/Info.plist promises to open on. Without
+# it the C++ parts are built for the build machine's own release, and macOS
+# refuses to start the app for a symbol an older one lacks.
+[env]
+MACOSX_DEPLOYMENT_TARGET = "11.0"

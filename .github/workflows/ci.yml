@@ -129,6 +129,18 @@ jobs:
           $headers = & dumpbin /headers target\debug\fastsonic.exe | Out-String
           if ($headers -notmatch $machine) { throw "fastsonic.exe is not built for $env:RUNNER_ARCH`:`n$headers" }
 
+      # Info.plist promises macOS 11. A C++ symbol that release lacks stops
+      # the app as it launches, so none may be left for the system to supply.
+      - name: Symbols macOS 11 lacks
+        if: runner.os == 'macOS'
+        run: |
+          cargo build --locked
+          nm -m target/debug/fastsonic > "$RUNNER_TEMP/fastsonic-symbols.txt"
+          if grep -E '\(undefined\) external .*(bad_function_call|basic_(ifstream|stringbuf|[io]?stringstream))' "$RUNNER_TEMP/fastsonic-symbols.txt"; then
+            echo "::error::Fastsonic asks macOS for C++ symbols that macOS 11 does not have"
+            exit 1
+          fi
+
       # The installer is otherwise compiled only when a release is tagged,
       # and each architecture takes its own branch of the script.
       - name: Windows installer syntax
