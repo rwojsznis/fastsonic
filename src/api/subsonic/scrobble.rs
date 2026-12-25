@@ -123,6 +123,11 @@ impl Scrobbler {
         play.was_playing = playing;
 
         if playing {
+            // A song can wait at its start for hours, after a sleep timer or
+            // a Next while paused. Its play starts when it is first heard.
+            if play.announced_at_ms.is_none() {
+                play.started_at_ms = now_ms;
+            }
             let due = play
                 .announced_at_ms
                 .is_none_or(|at| now_ms.saturating_sub(at) >= NOW_PLAYING_EVERY.as_millis() as u64);
@@ -370,6 +375,34 @@ mod tests {
             }
         }
         assert_eq!(submitted, Some(base));
+    }
+
+    /// Rule: a song that waited at its start, as the one after a sleep timer
+    /// does, started when it was first heard. A pause later on moves nothing.
+    #[test]
+    fn a_song_that_waited_started_when_it_was_first_heard() {
+        let mut scrobbler = Scrobbler::new();
+        let evening = 1_788_299_852_000_u64;
+        let morning = evening + 8 * 3_600_000;
+        let mut at = |second: u64, playing, now_ms| {
+            let position = Duration::from_secs(second);
+            scrobbler.observe(Some(SONG), position, THREE_MINUTES, playing, now_ms)
+        };
+        assert!(at(0, false, evening).is_empty());
+        let mut reports = Vec::new();
+        for second in 0..=95 {
+            let now_ms = morning + second * 1_000;
+            if second == 40 {
+                reports.extend(at(second, false, now_ms));
+            }
+            reports.extend(at(second, true, now_ms));
+        }
+        let played = Report::Played {
+            id: SONG.to_string(),
+            started_at_ms: morning,
+        };
+        assert!(reports.contains(&played), "{reports:?}");
+        assert_eq!(submissions(&reports), 1);
     }
 
     /// Rule: nothing playing reports nothing, and forgets what was.
