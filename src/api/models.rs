@@ -286,6 +286,13 @@ impl Track {
         join_names(self.artists.iter().map(|artist| artist.name.as_str()))
     }
 
+    /// Whether the song names this artist, as its main one or beside others.
+    pub fn credits(&self, artist_id: &str) -> bool {
+        self.artists
+            .iter()
+            .any(|artist| artist.id.as_deref() == Some(artist_id))
+    }
+
     pub fn image(&self, target: u32) -> Option<&str> {
         self.album
             .as_ref()

@@ -1683,6 +1683,7 @@ async fn songs_of(
         // The Liked Songs page. One request answers the whole list, which is
         // why it is a context rather than a list of URIs.
         convert::Kind::Collection => client.starred().await.map_err(text)?.song,
+        convert::Kind::ArtistLiked => client.starred_by(id).await.map_err(text)?,
     })
 }
 

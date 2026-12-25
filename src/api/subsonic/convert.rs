@@ -45,6 +45,9 @@ pub enum Kind {
     /// server rather than one per object, so its id is a fixed word; see
     /// [`COLLECTION_URI`].
     Collection,
+    /// The starred songs that credit the artist with this id: part of the
+    /// collection above, picked out by this app.
+    ArtistLiked,
 }
 
 impl Kind {
@@ -55,6 +58,7 @@ impl Kind {
             Self::Artist => "artist",
             Self::Playlist => "playlist",
             Self::Collection => "collection",
+            Self::ArtistLiked => "artist-liked",
         }
     }
 
@@ -65,6 +69,7 @@ impl Kind {
             "artist" => Some(Self::Artist),
             "playlist" => Some(Self::Playlist),
             "collection" => Some(Self::Collection),
+            "artist-liked" => Some(Self::ArtistLiked),
             _ => None,
         }
     }
@@ -93,6 +98,11 @@ pub fn artist_uri(id: &str) -> String {
 
 pub fn playlist_uri(id: &str) -> String {
     uri(Kind::Playlist, id)
+}
+
+/// An artist's liked songs, by the artist's id.
+pub fn artist_liked_uri(id: &str) -> String {
+    uri(Kind::ArtistLiked, id)
 }
 
 /// Splits a `sonic:kind:id` URI. The id keeps every remaining colon, since
@@ -646,6 +656,10 @@ mod tests {
         assert_eq!(parse_uri("sonic:bogus:x"), None);
         // Ids are opaque: whatever a server puts after the kind is the id.
         assert_eq!(parse_uri("sonic:track:a:b"), Some((Kind::Track, "a:b")));
+        assert_eq!(
+            parse_uri(&artist_liked_uri("a:b")),
+            Some((Kind::ArtistLiked, "a:b"))
+        );
     }
 
     #[test]
@@ -667,7 +681,13 @@ mod tests {
             radio_uri("sonic:track:a:b").as_deref(),
             Some("sonic:radio:track:a:b")
         );
-        for seed in [COLLECTION_URI, "sonic:track:", "sonic:bogus:x", "track:s1"] {
+        for seed in [
+            COLLECTION_URI,
+            "sonic:artist-liked:ar1",
+            "sonic:track:",
+            "sonic:bogus:x",
+            "track:s1",
+        ] {
             assert_eq!(radio_uri(seed), None, "{seed}");
         }
         assert_eq!(radio_seed("sonic:track:s1"), None);

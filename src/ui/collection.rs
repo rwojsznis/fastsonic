@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use egui::{Align, Layout, Rect, Sense, Vec2, pos2, vec2};
 
-use crate::api::models::{Album, DiscTitle, Image, PlayableItem, Playlist, pick_image};
+use crate::api::models::{Album, DiscTitle, Image, PlayableItem, Playlist, SavedTrack, pick_image};
 use crate::api::subsonic::convert;
 use crate::app::App;
 use crate::model::{
@@ -414,7 +414,11 @@ pub fn actions_row(
         {
             app.actions.push(Action::SaveRadio(seed.clone()));
         }
-        if let Some(uri) = &actions.play_uri {
+        // An artist's liked songs are nothing the server knows: they cannot
+        // be saved, linked to or based a radio on.
+        if let Some(uri) = &actions.play_uri
+            && convert::id_of(uri, convert::Kind::ArtistLiked).is_none()
+        {
             let more = theme::icon_button(
                 ui,
                 Icon::Ellipsis,
@@ -1359,7 +1363,7 @@ fn view_indices(items: &[TableItem], needle: &str, sort: Option<TableSort>) -> V
     visible
 }
 
-fn total_duration(items: &[TableItem]) -> u64 {
+pub(super) fn total_duration(items: &[TableItem]) -> u64 {
     items
         .iter()
         .map(|(item, _, _)| item.duration_ms() as u64)
@@ -1967,6 +1971,14 @@ fn album_hero(
     );
 }
 
+pub(super) fn liked_row(saved: &SavedTrack) -> TableItem {
+    (
+        PlayableItem::Track(saved.track.clone()),
+        saved.added_at.clone(),
+        None,
+    )
+}
+
 pub fn liked(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let revision = app.library.liked.revision;
@@ -1975,19 +1987,7 @@ pub fn liked(app: &mut App, ui: &mut egui::Ui) {
         if let Some(items) = table_items_hit(app, &Page::LikedSongs, revision, revision, names) {
             items
         } else {
-            let rows = app
-                .library
-                .liked
-                .items
-                .iter()
-                .map(|saved| {
-                    (
-                        PlayableItem::Track(saved.track.clone()),
-                        saved.added_at.clone(),
-                        None,
-                    )
-                })
-                .collect();
+            let rows = app.library.liked.items.iter().map(liked_row).collect();
             remember_table_items(app, Page::LikedSongs, revision, revision, names, rows)
         };
     let total = app.library.liked.total.unwrap_or(items.len() as u32);

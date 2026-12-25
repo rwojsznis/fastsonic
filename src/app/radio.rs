@@ -40,7 +40,7 @@ impl App {
                 .get(id)
                 .and_then(|page| page.artist.get())
                 .map(|artist| artist.name.clone()),
-            (Kind::Collection, _) => None,
+            (Kind::Collection | Kind::ArtistLiked, _) => None,
         }
     }
 

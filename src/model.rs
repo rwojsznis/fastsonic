@@ -94,6 +94,8 @@ pub enum Page {
     Playlist(String),
     Album(String),
     Artist(String),
+    /// The liked songs that credit an artist, by the artist's id.
+    ArtistLikedSongs(String),
     /// Songs the server picks to go with a song, playlist, album or
     /// artist, by the seed's URI.
     Radio(String),
@@ -113,6 +115,7 @@ impl Page {
             Page::Playlist(id) => format!("playlist:{id}"),
             Page::Album(id) => format!("album:{id}"),
             Page::Artist(id) => format!("artist:{id}"),
+            Page::ArtistLikedSongs(id) => format!("artist-liked:{id}"),
             Page::Radio(seed) => format!("radio:{seed}"),
             Page::Queue => "queue".into(),
             Page::Settings => "settings".into(),
@@ -135,6 +138,7 @@ impl Page {
                     "playlist" => Page::Playlist(id.into()),
                     "album" => Page::Album(id.into()),
                     "artist" => Page::Artist(id.into()),
+                    "artist-liked" => Page::ArtistLikedSongs(id.into()),
                     "radio" if crate::api::subsonic::convert::is_radio_seed(id) => {
                         Page::Radio(id.into())
                     }
@@ -313,11 +317,18 @@ impl<T> PagedList<T> {
         self.revision = self.revision.wrapping_add(1);
     }
 
+    /// Takes rows out. The next page to fetch moves up with the rows below
+    /// them, so that none is passed over.
     pub fn retain<F>(&mut self, f: F)
     where
         F: FnMut(&T) -> bool,
     {
+        let before = self.items.len();
         self.items.retain(f);
+        let gone = (before - self.items.len()) as u32;
+        if let Some(next) = &mut self.next_offset {
+            *next = next.saturating_sub(gone);
+        }
         self.revision = self.revision.wrapping_add(1);
     }
 

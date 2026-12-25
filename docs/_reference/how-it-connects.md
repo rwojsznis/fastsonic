@@ -89,6 +89,7 @@ It keeps results in memory and stops polling when hidden.
 | Action | Server requests |
 | --- | --- |
 | Browse | `getPlaylist`, `getAlbum` or `getArtist`. Sorting albums or artists locally can load all remaining pages. |
+| Open an artist page | One `getStarred2` finds your liked songs by the artist, unless all of Liked Songs has already loaded. |
 | Search | `search3` returns up to 50 results each for songs, albums and artists. Filtered views load more in batches of 50. |
 | Search playlists | Fastsonic fetches `getPlaylists` and matches names and comments locally. |
 | Start or refresh [radio](../_guide/using-fastsonic.md#radio) | `getSimilarSongs` for a song, album or up to five songs from a playlist. Artists use `getSimilarSongs2`. Your server handles any Last.fm requests. |

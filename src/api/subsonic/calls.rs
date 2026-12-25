@@ -21,6 +21,7 @@
 //!   `createPlaylist` with the existing `playlistId` and the full ordered
 //!   list of song ids, which keeps the id and the name.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -206,6 +207,13 @@ impl SubsonicClient {
         });
         self.starred.put(Arc::clone(&starred));
         Ok(starred)
+    }
+
+    /// The starred songs that credit an artist, to be played. The page that
+    /// lists them has usually just read the starred library, so a recent
+    /// answer serves as it is.
+    pub async fn starred_by(&self, artist_id: &str) -> Result<Vec<Child>> {
+        Ok(songs_by(self.starred_all(false).await?.as_ref(), artist_id))
     }
 
     pub async fn album_list(
@@ -522,7 +530,9 @@ impl SubsonicClient {
                 convert::Kind::Artist => StarKind::Artist,
                 // A playlist is owned or it is not, and the starred list
                 // is not an object; there is nothing to star in either.
-                convert::Kind::Playlist | convert::Kind::Collection => continue,
+                convert::Kind::Playlist
+                | convert::Kind::Collection
+                | convert::Kind::ArtistLiked => continue,
             };
             self.star(kind, id, saved).await?;
             // Done one at a time, so that a call that fails half way
@@ -1146,6 +1156,24 @@ fn newest_first(songs: &[Child]) -> Vec<SavedTrack> {
     tracks
 }
 
+/// The starred songs that credit an artist, in the order their page lists
+/// them, as the server described them.
+fn songs_by(starred: &Starred, artist_id: &str) -> Vec<Child> {
+    let described: HashMap<&str, &Child> = starred
+        .all
+        .song
+        .iter()
+        .map(|song| (song.id.as_str(), song))
+        .collect();
+    starred
+        .songs
+        .iter()
+        .filter(|saved| saved.track.credits(artist_id))
+        .filter_map(|saved| described.get(saved.track.id.as_deref()?).copied())
+        .cloned()
+        .collect()
+}
+
 /// How many results `play-search` looks through for one named exactly what
 /// was typed.
 const MATCH_CANDIDATES: u32 = 20;
@@ -1395,6 +1423,57 @@ mod tests {
             .map(|saved| saved.track.name.as_str())
             .collect();
         assert_eq!(order, ["newest", "middle", "older"]);
+    }
+
+    /// Playing an artist's liked songs plays the ones their page lists, in
+    /// its order: every song that credits them, whoever is named first. The
+    /// answer their page was drawn from serves, until a star changes it.
+    #[test]
+    fn an_artists_liked_songs_are_those_that_credit_them_newest_first() {
+        let by = |id: &str, day: &str, artists: &[&str]| Child {
+            artists: artists
+                .iter()
+                .map(|artist| super::super::types::ArtistId3 {
+                    id: (*artist).into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..song(id, Some(&format!("2026-09-{day}T10:00:00Z")))
+        };
+        // From a server without OpenSubsonic's list of artists.
+        let one_artist = Child {
+            artist: Some("Kestrel".into()),
+            artist_id: Some("a1".into()),
+            ..song("plain", Some("2026-09-04T10:00:00Z"))
+        };
+        let all = Starred2 {
+            song: vec![
+                by("older", "01", &["a1"]),
+                by("guest", "03", &["a2", "a1"]),
+                by("other", "02", &["a2"]),
+                one_artist,
+            ],
+            ..Default::default()
+        };
+        // Signed out, so that asking the server is an error.
+        let client = SubsonicClient::new(
+            crate::http_client_builder().build().expect("a client"),
+            Arc::default(),
+            20,
+        );
+        client.starred.put(Arc::new(Starred {
+            songs: newest_first(&all.song),
+            all,
+        }));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime");
+        let songs = |artist| runtime.block_on(client.starred_by(artist));
+        assert_eq!(song_ids(&songs("a1").unwrap()), ["plain", "guest", "older"]);
+        assert_eq!(song_ids(&songs("a2").unwrap()), ["guest", "other"]);
+        assert!(songs("a3").unwrap().is_empty());
+        client.starred.forget();
+        assert!(matches!(songs("a1"), Err(ApiError::NotSignedIn)));
     }
 
     #[test]

@@ -6317,6 +6317,9 @@ mod tests {
             Page::Artist("art0".into()),
             // One with a Last.fm key, which has both.
             Page::Artist("art2".into()),
+            // Songs of theirs you liked, and an artist with none.
+            Page::ArtistLikedSongs("art0".into()),
+            Page::ArtistLikedSongs("missing".into()),
             Page::Radio(track_uri("trk0")),
             Page::Radio(playlist_uri("pl1")),
             // A bare server's: nothing goes with anything.

@@ -137,6 +137,12 @@ An album on more than one disc has a heading above each disc's songs, with the
 disc's title if your server knows one, and its songs are numbered within their
 disc. Sorting the album takes the headings away.
 
+## Liked songs by an artist
+
+If you have liked songs by an artist, as the main artist or a guest, their
+page has a **Liked Songs** row above Popular. It opens a list of those songs,
+the latest like first, to play, shuffle, sort or filter.
+
 ## Discography
 
 An artist's discography can be narrowed to Albums, Singles & EPs,

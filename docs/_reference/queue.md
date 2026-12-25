@@ -6,9 +6,9 @@ under **Next up**, are the songs that come next in whatever playlist or
 album is playing. Your songs always play first.
 
 Above the playing song, the queue names the album, playlist, artist,
-Liked Songs, or radio it came from; a radio is named after the song,
-playlist, album, or artist it is based on. Select that name to open its
-page.
+Liked Songs, liked songs by an artist, or radio it came from; a radio is
+named after the song, playlist, album, or artist it is based on. Select that
+name to open its page.
 
 The **Shuffle** button beside a page's **Play** button changes the shuffle
 mode and starts nothing. Chosen while nothing plays, it applies to the next

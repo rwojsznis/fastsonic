@@ -8,8 +8,8 @@ use egui::Color32;
 
 use crate::api::PlayRequest;
 use crate::api::models::{
-    Album, Artist, ArtistRef, Image, PlayableItem, Playlist, Queue, SearchResults, Starred, Track,
-    User, pick_image,
+    Album, Artist, ArtistRef, Image, PlayableItem, Playlist, Queue, SavedTrack, SearchResults,
+    Starred, Track, User, pick_image,
 };
 use crate::api::subsonic::ServerHeaders;
 use crate::api::subsonic::convert::{self, COLLECTION_URI, Kind};
@@ -362,6 +362,12 @@ pub struct App {
     track_used: HashMap<String, Instant>,
     /// Built table rows, keyed by page. Capped; dropped on reset and eviction.
     pub table_rows: HashMap<Page, TableRowsCache>,
+    /// The artist whose liked songs were counted last: the revision of Liked
+    /// Songs then, the artist's id and the count.
+    liked_count: Option<(u64, String, usize)>,
+    /// A song was liked or unliked while a page of Liked Songs was on its
+    /// way. The page may have left the server before that.
+    liked_outdated: bool,
 
     pub history: Vec<Page>,
     pub history_index: usize,
@@ -770,6 +776,8 @@ impl App {
             page_used: HashMap::new(),
             track_used: HashMap::new(),
             table_rows: HashMap::new(),
+            liked_count: None,
+            liked_outdated: false,
             history: vec![first_page],
             history_index: 0,
             saved: HashMap::new(),
@@ -1279,12 +1287,17 @@ impl App {
 
     /// Whether the loaded playlist or Liked Songs row at `position` holds
     /// `uri`; `None` when that playlist row is not loaded or the context is
-    /// neither. Liked Songs rows move as songs are starred and unstarred
-    /// elsewhere, and a row past the end has moved up: the list holds each
-    /// song once, so marking every copy marks the one row.
+    /// neither. Liked Songs rows, and an artist's among them, move as songs
+    /// are starred and unstarred elsewhere, and a row past the end has moved
+    /// up: the list holds each song once, so marking every copy marks the one
+    /// row.
     fn context_row_holds(&self, context_uri: &str, position: u32, uri: &str) -> Option<bool> {
         if context_uri == COLLECTION_URI {
             let row = self.library.liked.items.get(position as usize);
+            return Some(row.is_some_and(|row| row.track.uri == uri));
+        }
+        if let Some(artist) = convert::id_of(context_uri, Kind::ArtistLiked) {
+            let row = self.liked_songs_by(artist).nth(position as usize);
             return Some(row.is_some_and(|row| row.track.uri == uri));
         }
         let id = convert::id_of(context_uri, Kind::Playlist)?;
@@ -1334,6 +1347,12 @@ impl App {
             return Some(PlayingFrom {
                 name: "Liked Songs".into(),
                 page: Page::LikedSongs,
+            });
+        }
+        if let Some(artist) = convert::id_of(&context, Kind::ArtistLiked) {
+            return Some(PlayingFrom {
+                name: self.liked_title_by(artist),
+                page: Page::ArtistLikedSongs(artist.into()),
             });
         }
         if let Some(seed) = convert::radio_seed(&context) {
@@ -2058,6 +2077,8 @@ impl App {
         self.search.more = None;
         self.search.more_error = None;
         self.table_rows.clear();
+        self.liked_count = None;
+        self.liked_outdated = false;
         self.page_used.clear();
         self.track_used.clear();
         // Who listens belongs to the account that asked; an answer still on
@@ -2078,6 +2099,7 @@ impl App {
                     Page::Playlist(id) => self.playlist_pages.contains_key(id),
                     Page::Album(id) => self.album_pages.contains_key(id),
                     Page::Radio(seed) => self.radio_pages.contains_key(seed),
+                    Page::ArtistLikedSongs(id) => self.artist_pages.contains_key(id),
                     Page::LikedSongs | Page::TopSongs => true,
                     _ => false,
                 }
@@ -2431,7 +2453,9 @@ impl App {
                     .find(|track| track.uri == uri)
                     .cloned()
             })
-        } else if context_uri == COLLECTION_URI {
+        } else if context_uri == COLLECTION_URI
+            || convert::id_of(context_uri, Kind::ArtistLiked).is_some()
+        {
             self.library
                 .liked
                 .items
@@ -3809,7 +3833,7 @@ impl App {
             Page::Home => self.load_home(false),
             Page::TopSongs => self.load_top_songs(false),
             Page::Search => {}
-            Page::LikedSongs => {
+            Page::LikedSongs | Page::ArtistLikedSongs(_) => {
                 if !self.library.liked.loaded_once {
                     self.load_more(Page::LikedSongs);
                 }
@@ -4013,7 +4037,7 @@ impl App {
 
     pub fn load_more(&mut self, page: Page) {
         match page {
-            Page::LikedSongs => {
+            Page::LikedSongs | Page::ArtistLikedSongs(_) => {
                 let list = &mut self.library.liked;
                 if let Some(offset) = list.next_offset.filter(|_| list.can_load_more()) {
                     list.loading = true;
@@ -4152,6 +4176,8 @@ impl App {
             Page::Artist(id) => {
                 self.artist_pages.remove(id);
             }
+            // What loaded before the failure stays, and the rest is asked for.
+            Page::ArtistLikedSongs(_) => {}
             Page::Radio(seed) => {
                 // A new mix replaces the songs on screen when it arrives.
                 if self.refresh_radio(seed) {
@@ -4163,7 +4189,7 @@ impl App {
             // engine is the only thing that knows what the queue is.
             _ => {}
         }
-        self.ensure_loaded(page);
+        self.load_opened(page);
     }
 
     /// Rule 5: a chosen row of Next up plays at once, and the rows above
@@ -4430,7 +4456,7 @@ impl App {
                 Ok(user) => {
                     self.user = Some(user);
                     let page = self.page().clone();
-                    self.ensure_loaded(page);
+                    self.load_opened(page);
                     if let Some(_now) = self.now_playing() {}
                 }
                 Err(error) => {
@@ -4830,17 +4856,20 @@ impl App {
                 }
             },
             ApiResponse::SavedTracks { offset, result, .. } => {
+                let list = &mut self.library.liked;
+                let outdated = std::mem::take(&mut self.liked_outdated);
                 match result {
+                    _ if outdated => list.loading = false,
                     Ok(page) => {
-                        for item in &page.items {
-                            self.saved.insert(item.track.uri.clone(), true);
-                        }
-                        self.library.liked.absorb(offset, page);
+                        let starred = |item: &SavedTrack| (item.track.uri.clone(), true);
+                        let flags = page.items.iter().map(starred).collect();
+                        list.absorb(offset, page);
+                        self.note_saved(flags);
                     }
-                    Err(error) => self.library.liked.fail(error.to_string()),
+                    Err(error) => return list.fail(error.to_string()),
                 }
-                // A sorted table means the whole list, not the loaded part.
-                if self.table_sorts.contains_key(&Page::LikedSongs) {
+                if self.every_liked_song_wanted() || (outdated && *self.page() == Page::LikedSongs)
+                {
                     self.load_more(Page::LikedSongs);
                 }
             }
@@ -4895,6 +4924,7 @@ impl App {
                 // looked at once.
                 let (changed, left) = uris.split_at(done.min(uris.len()));
                 let mut liked = 0;
+                let mut new_likes = Vec::new();
                 for uri in changed {
                     let Some(before) = before.remove(uri) else {
                         continue;
@@ -4905,7 +4935,10 @@ impl App {
                             if before != Some(saved) {
                                 liked += if saved { 1 } else { -1 };
                             }
-                            if !saved {
+                            self.liked_outdated |= self.library.liked.loading;
+                            if saved {
+                                new_likes.push(uri);
+                            } else {
                                 self.library.liked.retain(|item| item.track.uri != *uri);
                             }
                         }
@@ -4919,18 +4952,10 @@ impl App {
                         self.saved.insert(uri.clone(), before.unwrap_or(!saved));
                     }
                 }
-                let list = &mut self.library.liked;
-                let total = list.total.map(|total| total.saturating_add_signed(liked));
-                // The newly liked songs go on top, so the list is read again.
-                let song = |uri: &String| util::uri_kind(uri) == Some("track");
-                let reload = saved && list.loaded_once && changed.iter().any(song);
-                if reload {
-                    list.reset();
-                }
-                list.total = total;
-                if reload && matches!(self.page(), Page::LikedSongs) {
-                    self.load_more(Page::LikedSongs);
-                }
+                let total = self.library.liked.total;
+                let total = total.map(|total| total.saturating_add_signed(liked));
+                self.list_new_likes(&new_likes);
+                self.library.liked.total = total;
                 match result {
                     Ok(()) => {
                         let message =
@@ -5137,7 +5162,7 @@ impl App {
         }
         self.page_used.insert(page.clone(), Instant::now());
         if *self.page() == page {
-            self.ensure_loaded(page.clone());
+            self.load_opened(page.clone());
             self.retain_table_rows(&page);
             return;
         }
@@ -5147,7 +5172,7 @@ impl App {
             self.history.remove(0);
         }
         self.history_index = self.history.len() - 1;
-        self.ensure_loaded(page.clone());
+        self.load_opened(page.clone());
         self.retain_table_rows(&page);
         self.evict_stale_pages();
     }
@@ -5165,11 +5190,16 @@ impl App {
 
         let mut protected: HashSet<Page> = HashSet::new();
         protected.insert(self.page().clone());
+        if let Page::ArtistLikedSongs(id) = self.page() {
+            protected.insert(Page::Artist(id.clone()));
+        }
         if let Some(uri) = self.playing_context_uri() {
             match convert::parse_uri(&uri) {
                 Some((Kind::Playlist, id)) => protected.insert(Page::Playlist(id.into())),
                 Some((Kind::Album, id)) => protected.insert(Page::Album(id.into())),
-                Some((Kind::Artist, id)) => protected.insert(Page::Artist(id.into())),
+                Some((Kind::Artist | Kind::ArtistLiked, id)) => {
+                    protected.insert(Page::Artist(id.into()))
+                }
                 _ => convert::radio_seed(&uri)
                     .is_some_and(|seed| protected.insert(Page::Radio(seed))),
             };
@@ -5208,7 +5238,7 @@ impl App {
         self.page_used.retain(|page, _| match page {
             Page::Playlist(id) => self.playlist_pages.contains_key(id),
             Page::Album(id) => self.album_pages.contains_key(id),
-            Page::Artist(id) => self.artist_pages.contains_key(id),
+            Page::Artist(id) | Page::ArtistLikedSongs(id) => self.artist_pages.contains_key(id),
             Page::Radio(seed) => self.radio_pages.contains_key(seed),
             _ => true,
         });
@@ -5341,7 +5371,10 @@ impl App {
                 .map(|item| item.track.uri.clone())
                 .collect()
         } else {
-            return None;
+            let id = convert::id_of(context_uri, Kind::ArtistLiked)?;
+            self.liked_songs_by(id)
+                .map(|item| item.track.uri.clone())
+                .collect()
         };
         (!uris.is_empty()).then_some(uris)
     }
@@ -5907,7 +5940,7 @@ impl App {
                 if self.can_go_back() {
                     self.history_index -= 1;
                     let page = self.page().clone();
-                    self.ensure_loaded(page.clone());
+                    self.load_opened(page.clone());
                     self.retain_table_rows(&page);
                 }
             }
@@ -5915,7 +5948,7 @@ impl App {
                 if self.can_go_forward() {
                     self.history_index += 1;
                     let page = self.page().clone();
-                    self.ensure_loaded(page.clone());
+                    self.load_opened(page.clone());
                     self.retain_table_rows(&page);
                 }
             }
@@ -8403,6 +8436,7 @@ fn cap_uris_around(uris: &[String], index: u32) -> (Vec<String>, u32) {
     (uris[start..end].to_vec(), index - start as u32)
 }
 
+mod artist_liked;
 mod playlist_editor;
 mod playlist_refresh;
 mod radio;

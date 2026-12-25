@@ -2,13 +2,19 @@
 
 use std::sync::Arc;
 
+use egui::{Rect, Sense, Vec2, pos2, vec2};
+
 use crate::api::models::{Artist, PlayableItem, pick_image};
+use crate::api::subsonic::convert;
 use crate::app::App;
 use crate::model::{Action, DiscographyFilter, DragAlbum, Loadable, Page, RowContext};
 use crate::theme::{self, Icon};
 use crate::util;
 
-use super::collection::{Hero, hero, hero_images};
+use super::collection::{
+    Actions, Hero, Table, actions_row, hero, hero_images, liked_row, prepare_table_view,
+    remember_table_items, table, table_items_hit, total_duration,
+};
 use super::widgets::{self, TrackRow};
 
 pub fn show(app: &mut App, ui: &mut egui::Ui, id: &str) {
@@ -25,6 +31,22 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, id: &str) {
         Loadable::Loaded(artist) => {
             artist_hero(app, ui, artist, preview.as_deref());
             artist_actions(app, ui, artist);
+
+            // Until all the liked songs are here to be counted, one of theirs
+            // among those that are, or a liked one under Popular, is enough to
+            // know there is a list.
+            let liked = app.liked_count_by(id);
+            let known = || {
+                let popular = page.top_tracks.get().into_iter().flatten();
+                app.liked_songs_by(id).next().is_some()
+                    || popular
+                        .into_iter()
+                        .any(|track| app.is_saved(&track.uri) == Some(true))
+            };
+            if liked.map_or_else(known, |count| count > 0) {
+                liked_songs_row(app, ui, artist, liked);
+                ui.add_space(20.0);
+            }
 
             // Last.fm-backed on Navidrome, so a server without it configured
             // gets no empty section pretending something failed.
@@ -250,6 +272,179 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, id: &str) {
         }
     }
     app.artist_pages.insert(id.to_string(), page);
+}
+
+/// The way to the artist's liked songs. `count` is `None` until all the liked
+/// songs are here to be counted.
+fn liked_songs_row(app: &mut App, ui: &mut egui::Ui, artist: &Artist, count: Option<usize>) {
+    let palette = app.palette;
+    let count = count.map(|count| format!("You've liked {}", songs(count)));
+    let size = vec2(ui.available_width().min(440.0), 64.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| {
+        let label = match &count {
+            Some(count) => format!("Liked Songs, {count}"),
+            None => "Liked Songs".into(),
+        };
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+    });
+    theme::focus_ring(ui, &response);
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, f32::from(theme::RADIUS), palette.surface_hover);
+    }
+    let picture = Rect::from_min_size(rect.min + Vec2::splat(8.0), Vec2::splat(48.0));
+    widgets::paint_cover(
+        ui,
+        &palette,
+        pick_image(&artist.images, 64),
+        picture,
+        24.0,
+        Icon::User,
+        Some(app.backend.art()),
+    );
+    // A heart on the picture's edge tells the row from the artist's own.
+    let badge = Rect::from_center_size(picture.max - Vec2::splat(6.0), Vec2::splat(20.0));
+    ui.painter()
+        .circle_filled(badge.center(), 10.0, palette.accent);
+    theme::paint_icon(ui, Icon::HeartFilled, badge, 11.0, palette.on_accent);
+    let mut text = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(Rect::from_min_max(
+                pos2(picture.right() + 14.0, rect.top()),
+                rect.max - vec2(12.0, 0.0),
+            ))
+            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+    );
+    text.spacing_mut().item_spacing.y = 2.0;
+    text.add_space(if count.is_some() { 13.0 } else { 23.0 });
+    theme::text(
+        &mut text,
+        "Liked Songs",
+        theme::semibold(15.0),
+        palette.text,
+    );
+    if let Some(count) = count {
+        theme::text(&mut text, count, theme::regular(13.0), palette.secondary);
+    }
+    if response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+    {
+        app.actions
+            .push(Action::Open(Page::ArtistLikedSongs(artist.id.clone())));
+    }
+}
+
+/// "1 song", "2 songs".
+fn songs(count: usize) -> String {
+    let songs = if count == 1 { "song" } else { "songs" };
+    format!("{} {songs}", util::format_count(count as u64))
+}
+
+/// The liked songs that credit an artist, in liked order: Liked Songs cut
+/// down to them, and played as a list of their own.
+pub fn liked_songs(app: &mut App, ui: &mut egui::Ui, id: &str) {
+    let key = Page::ArtistLikedSongs(id.to_string());
+    let revision = app.library.liked.revision;
+    let names = app.user_names_revision;
+    let items = match table_items_hit(app, &key, revision, revision, names) {
+        Some(items) => items,
+        None => {
+            let rows = app.liked_songs_by(id).map(liked_row).collect();
+            remember_table_items(app, key.clone(), revision, revision, names, rows)
+        }
+    };
+    let title = app.liked_title_by(id);
+    let artist = app
+        .artist_pages
+        .get(id)
+        .and_then(|page| page.artist.get())
+        .or_else(|| app.known_artist(id))
+        .cloned();
+    let count = app.liked_count_by(id).filter(|count| *count > 0);
+    let mut byline = Vec::new();
+    if let Some(artist) = &artist {
+        byline.push((artist.name.clone(), Some(Page::Artist(id.to_string()))));
+    }
+    if let Some(count) = count {
+        let duration = util::format_total_ms(total_duration(&items));
+        byline.push((format!("{}, {duration}", songs(count)), None));
+    }
+    let images = artist.as_ref().map_or(&[][..], |artist| &artist.images);
+    hero(
+        app,
+        ui,
+        Hero {
+            images: hero_images(images, None),
+            album: None,
+            liked: images.is_empty(),
+            kind: "Liked Songs",
+            title: &title,
+            description: None,
+            byline,
+            byline_tooltip: None,
+            round: !images.is_empty(),
+        },
+    );
+
+    let uri = convert::artist_liked_uri(id);
+    let filter_id = egui::Id::new(("artist-liked-filter", id));
+    let mut filter = ui
+        .data(|data| data.get_temp::<String>(filter_id))
+        .unwrap_or_default();
+    let needle = filter.trim().to_lowercase();
+    let sort = app.table_sorts.get(&key).copied();
+    let shown = prepare_table_view(ui, app, &key, &items, &needle, sort, revision);
+    // With none to play, Play is disabled like a filter's that matches none.
+    let nothing = || items.is_empty().then(|| Arc::from([]));
+    actions_row(
+        app,
+        ui,
+        Actions {
+            play_uri: Some(uri.clone()),
+            view: shown.view_uris.clone().or_else(nothing),
+            saved: None,
+            saved_icons: (Icon::Heart, Icon::HeartFilled),
+            saved_tooltips: ("", ""),
+            owned_playlist: None,
+            reload: None,
+            name: &title,
+        },
+        Some(&mut filter),
+    );
+    ui.data_mut(|data| data.insert_temp(filter_id, filter.clone()));
+
+    let liked = &app.library.liked;
+    if items.is_empty() && liked.is_complete() {
+        theme::subtle(ui, &app.palette, "No liked songs by this artist.");
+        return;
+    }
+    let error = liked.error.clone();
+    table(
+        app,
+        ui,
+        Table {
+            items: &items,
+            context: RowContext::Context {
+                uri,
+                editable_playlist: None,
+            },
+            show_album: true,
+            show_cover: true,
+            show_added: true,
+            show_added_by: false,
+            page: key,
+            // The rest comes by itself, whatever part of the list is on
+            // screen, until a read fails.
+            loading: !app.library.liked.is_complete() && error.is_none(),
+            error: error.as_deref(),
+            can_load_more: false,
+            filter: &filter,
+            items_revision: revision,
+            disc_titles: &[],
+        },
+    );
 }
 
 /// What a list already said about an artist whose details are not here,
