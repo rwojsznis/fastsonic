@@ -4675,6 +4675,10 @@ impl App {
                         if let Some(Dialog::CreatePlaylist { add_uris, .. }) = self.dialog.take()
                             && !add_uris.is_empty()
                         {
+                            // The page counts the songs on their way, so it
+                            // reads its rows once they are in: a read sent
+                            // now could miss them and still land last.
+                            self.playlist_pages.entry(playlist.id.clone()).or_default();
                             self.send_playlist_write(ApiRequest::AddToPlaylist {
                                 playlist_id: playlist.id.clone(),
                                 playlist_name: playlist.name.clone(),
@@ -4726,13 +4730,8 @@ impl App {
                         {
                             playlist.snapshot_id = Some(snapshot.clone());
                         }
-                        if let Some(page) = self.playlist_pages.get_mut(&id).filter(|_| settled) {
-                            // The rows on screen already show the edit; they
-                            // stay until the server's copy replaces them.
-                            page.items.reload();
-                            page.tail_checked = false;
-                            page.cache_complete = false;
-                            page.pending_cache = None;
+                        if settled {
+                            self.retire_playlist_reads(&id);
                         }
                         if matches!(self.page(), Page::Playlist(current) if *current == id) {
                             self.ensure_loaded(Page::Playlist(id.clone()));
@@ -4747,14 +4746,11 @@ impl App {
                         self.toast_error(format!("Playlist change failed: {error}"));
                         // What it holds is the server's to say again.
                         self.playlist_edits.remove(&id);
-                        if let Some(page) = self.playlist_pages.get_mut(&id).filter(|_| settled) {
-                            page.items.reload();
-                            page.contributors.clear();
-                            page.tail_checked = false;
-                            page.cache_complete = false;
-                            page.pending_cache = None;
-                        }
                         if settled {
+                            self.retire_playlist_reads(&id);
+                            if let Some(page) = self.playlist_pages.get_mut(&id) {
+                                page.contributors.clear();
+                            }
                             self.ensure_loaded(Page::Playlist(id));
                         }
                     }
@@ -7142,6 +7138,26 @@ impl App {
             page.pending_writes += 1;
         }
         self.backend.api(request);
+    }
+
+    /// Marks a playlist's rows to be read again, once its last edit is
+    /// answered. The rows on screen already show the edits, so they stay
+    /// until the server's copy replaces them. A read sent before the edits
+    /// may still be on its way without them; it belongs to the generation
+    /// before this one, so it counts for nothing whenever it lands.
+    fn retire_playlist_reads(&mut self, id: &str) {
+        let Some(page) = self.playlist_pages.get_mut(id) else {
+            return;
+        };
+        self.load_generation += 1;
+        page.generation = self.load_generation;
+        if page.playlist.is_loading() {
+            page.playlist = Loadable::NotLoaded;
+        }
+        page.items.reload();
+        page.tail_checked = false;
+        page.cache_complete = false;
+        page.pending_cache = None;
     }
 
     /// Whether this account may change the playlist's songs.
@@ -10755,7 +10771,7 @@ mod tests {
             app.handle_api(ApiResponse::PlaylistItems {
                 id: "mix".into(),
                 offset: 0,
-                generation: 0,
+                generation: app.playlist_pages["mix"].generation,
                 result: Ok(crate::api::models::Page {
                     items: uris
                         .iter()
@@ -14576,6 +14592,122 @@ mod tests {
         }
     }
 
+    /// The rows of a playlist asked for since the last call, by the
+    /// generation each read belongs to.
+    fn playlist_rows_asked(app: &App) -> Vec<u64> {
+        app.backend
+            .asked_api()
+            .into_iter()
+            .filter_map(|request| match request {
+                ApiRequest::PlaylistItems { generation, .. } => Some(generation),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A whole read of a playlist's rows, as the server answers it.
+    fn playlist_rows(id: &str, generation: u64, uris: &[&str]) -> ApiResponse {
+        ApiResponse::PlaylistItems {
+            id: id.into(),
+            offset: 0,
+            generation,
+            result: Ok(crate::api::models::Page {
+                items: uris
+                    .iter()
+                    .map(|uri| crate::api::models::PlaylistItem {
+                        item: Some(PlayableItem::Track(Track {
+                            uri: (*uri).into(),
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    })
+                    .collect(),
+                total: uris.len() as u32,
+                ..Default::default()
+            }),
+        }
+    }
+
+    fn shown_playlist_rows(app: &App, id: &str) -> Vec<String> {
+        app.playlist_pages[id]
+            .items
+            .items
+            .iter()
+            .filter_map(|row| row.playable().map(|item| item.uri().to_string()))
+            .collect()
+    }
+
+    /// A playlist created with songs (Save queue as playlist, a saved
+    /// radio) opens while they are still being added. Whichever answer comes
+    /// first, the page ends up showing them, or no songs when adding them
+    /// failed.
+    #[test]
+    fn a_new_playlist_shows_the_songs_it_was_created_with() {
+        let songs = ["sonic:track:one", "sonic:track:two"];
+        for (written_first, added) in [(true, true), (false, true), (true, false)] {
+            let mut app = headless_app();
+            app.backend.set_offline(true);
+            app.auth = AuthStatus::Connected {
+                username: "me".into(),
+            };
+            app.apply(
+                Action::CreatePlaylist {
+                    name: "Song Radio".into(),
+                    public: false,
+                    add_uris: songs.map(String::from).to_vec(),
+                },
+                &egui::Context::default(),
+            );
+            app.backend.asked_api();
+            app.handle_api(ApiResponse::PlaylistCreated(Ok(Playlist {
+                id: "radio".into(),
+                uri: "sonic:playlist:radio".into(),
+                name: "Song Radio".into(),
+                ..Default::default()
+            })));
+            assert_eq!(*app.page(), Page::Playlist("radio".into()));
+
+            // The server answers a read sent before the songs were in
+            // without them, and one sent after with them.
+            let early = playlist_rows_asked(&app);
+            let written = ApiResponse::PlaylistItemsChanged {
+                id: "radio".into(),
+                message: String::new(),
+                result: if added {
+                    Ok(None)
+                } else {
+                    Err(crate::api::subsonic::ApiError::NotSignedIn)
+                },
+            };
+            let held: &[&str] = if added { &songs } else { &[] };
+            if written_first {
+                app.handle_api(written);
+                for generation in playlist_rows_asked(&app) {
+                    app.handle_api(playlist_rows("radio", generation, held));
+                }
+                for generation in early {
+                    app.handle_api(playlist_rows("radio", generation, &[]));
+                }
+            } else {
+                for generation in early {
+                    app.handle_api(playlist_rows("radio", generation, &[]));
+                }
+                app.handle_api(written);
+                for generation in playlist_rows_asked(&app) {
+                    app.handle_api(playlist_rows("radio", generation, held));
+                }
+            }
+            let rows = &app.playlist_pages["radio"].items;
+            assert!(rows.is_complete() && !rows.loading);
+            assert_eq!(
+                shown_playlist_rows(&app, "radio"),
+                held,
+                "written first: {written_first}"
+            );
+            app.backend.shutdown();
+        }
+    }
+
     /// Page caches stay bounded: the least recently used go first, while
     /// the open page and the playing context stay whatever their age.
     /// Two edits on their way: a read of the rows that left before them is
@@ -14641,20 +14773,8 @@ mod tests {
         app.backend.asked_api();
 
         // A read that left before the edits answers with the old order.
-        app.handle_api(ApiResponse::PlaylistItems {
-            id: "p".into(),
-            offset: 0,
-            generation: 7,
-            result: Ok(crate::api::models::Page {
-                items: vec![
-                    row("sonic:track:a"),
-                    row("sonic:track:b"),
-                    row("sonic:track:c"),
-                ],
-                total: 3,
-                ..Default::default()
-            }),
-        });
+        let before = ["sonic:track:a", "sonic:track:b", "sonic:track:c"];
+        app.handle_api(playlist_rows("p", 7, &before));
         assert_eq!(
             uris(&app),
             edited,
@@ -14684,6 +14804,61 @@ mod tests {
         assert_eq!(page.pending_writes, 0);
         assert!(page.items.refreshing, "the last answer reloads the rows");
         assert_eq!(uris(&app), edited, "and they stay on screen meanwhile");
+
+        // The read from before the edits can also be the last to land.
+        app.handle_api(playlist_rows("p", 7, &before));
+        assert_eq!(uris(&app), edited, "it still counts for nothing");
+        let generation = app.playlist_pages["p"].generation;
+        app.handle_api(playlist_rows("p", generation, &before));
+        assert_eq!(uris(&app), before, "the server has the last word");
+    }
+
+    /// Details still on their way when an edit is answered were asked for
+    /// before it, so they are asked for again rather than waited for.
+    #[test]
+    fn details_read_before_an_edit_are_asked_for_again() {
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+        app.auth = AuthStatus::Connected {
+            username: "me".into(),
+        };
+        let ctx = egui::Context::default();
+        app.open(Page::Playlist("p".into()));
+        app.apply(
+            Action::AddToPlaylist {
+                playlist_id: "p".into(),
+                playlist_name: "Mine".into(),
+                uris: vec!["sonic:track:a".into()],
+            },
+            &ctx,
+        );
+        let early = app.playlist_pages["p"].generation;
+        app.backend.asked_api();
+        app.handle_api(ApiResponse::PlaylistItemsChanged {
+            id: "p".into(),
+            message: String::new(),
+            result: Ok(None),
+        });
+        let generation = app.playlist_pages["p"].generation;
+        assert_ne!(generation, early);
+        assert!(app.backend.asked_api().iter().any(|request| matches!(
+            request,
+            ApiRequest::Playlist { generation: asked, .. } if *asked == generation
+        )));
+        for (generation, songs) in [(generation, 1), (early, 0)] {
+            app.handle_api(ApiResponse::Playlist {
+                id: "p".into(),
+                generation,
+                result: Ok(Playlist {
+                    id: "p".into(),
+                    tracks: Some(crate::api::models::TrackCount { total: songs }),
+                    ..Default::default()
+                }),
+            });
+        }
+        let page = &app.playlist_pages["p"];
+        assert_eq!(page.playlist.get().map(Playlist::track_total), Some(1));
+        app.backend.shutdown();
     }
 
     /// A playlist cache whose snapshot matches but whose song count does not

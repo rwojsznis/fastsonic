@@ -1575,7 +1575,10 @@ pub fn playlist(app: &mut App, ui: &mut egui::Ui, id: &str) {
                     show_added: false,
                     show_added_by: made_together,
                     page: Page::Playlist(id.to_string()),
-                    loading: page.items.loading,
+                    // A new playlist's rows are read once the songs it was
+                    // created with are in; until then it is not empty.
+                    loading: page.items.loading
+                        || (items.is_empty() && !page.items.loaded_once && page.pending_writes > 0),
                     error: page.items.error.as_deref(),
                     can_load_more: page.items.can_load_more(),
                     filter: &page.filter,

@@ -3415,6 +3415,30 @@ mod tests {
         app.backend.shutdown();
     }
 
+    /// A playlist just created with songs waits for them behind skeleton
+    /// rows; only one read to hold none says it is empty.
+    #[test]
+    fn a_playlist_waiting_for_its_first_songs_is_not_shown_as_empty() {
+        let (ctx, mut app) = accessible_app("new-playlist-songs");
+        let says_empty = |ctx: &egui::Context, app: &mut App| {
+            view_frame(ctx, app, vec![], loading_playlist)
+                .iter()
+                .any(|(text, _)| text == "Nothing here yet")
+        };
+        let page = app.playlist_pages.get_mut("pl1").unwrap();
+        page.items = crate::model::PagedList::default();
+        page.pending_writes = 1;
+        assert!(!says_empty(&ctx, &mut app));
+        assert!(!loading_skeletons(&ctx, &mut app, loading_playlist).is_empty());
+
+        let page = app.playlist_pages.get_mut("pl1").unwrap();
+        page.pending_writes = 0;
+        page.items.set_cached(Vec::new());
+        assert!(says_empty(&ctx, &mut app));
+        assert!(loading_skeletons(&ctx, &mut app, loading_playlist).is_empty());
+        app.backend.shutdown();
+    }
+
     /// A failed page keeps what was known above its Retry button; a link
     /// to something no list has shown has nothing to keep.
     #[test]
