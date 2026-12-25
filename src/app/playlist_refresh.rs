@@ -16,6 +16,8 @@
 //! since, for smart playlists only, which says when a read would pick again.
 //! Either way it is read once a check, and never because of what a read said.
 
+use std::collections::BTreeSet;
+
 use super::*;
 use crate::api::models::PlaylistItem;
 use crate::backend::ApiResult;
@@ -36,13 +38,25 @@ impl PlaylistPage {
 }
 
 impl App {
-    /// Shows what changed in the playlist on screen, and checks it again
-    /// when that is due.
+    /// Shows what the server said about the playlist on screen, and checks
+    /// it again when that is due.
     pub(super) fn poll_open_playlist(&mut self, ctx: &egui::Context, now: Instant) {
         let Page::Playlist(id) = self.page().clone() else {
             return;
         };
-        self.show_fresh_playlist(ctx, &id);
+        if self
+            .playlist_pages
+            .get(&id)
+            .is_some_and(|page| page.fresh.is_some() || page.pending_cache.is_some())
+        {
+            self.rows_held = self.rows_in_use(ctx);
+            if self.rows_held {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            } else {
+                self.settle_saved_playlist(&id);
+                self.show_fresh_playlist(&id);
+            }
+        }
         if let Some(due) = self.check_playlist(&id, PLAYLIST_CHECK, now) {
             ctx.request_repaint_after(due);
         }
@@ -162,24 +176,21 @@ impl App {
         }
     }
 
-    /// Puts the changed playlist in the page's place.
-    fn show_fresh_playlist(&mut self, ctx: &egui::Context, id: &str) {
-        if self
-            .playlist_pages
-            .get(id)
-            .is_none_or(|page| page.fresh.is_none())
-        {
-            return;
-        }
-        // A press, a drag, a menu and a dialog act on the rows they began
-        // over, so the new ones wait until that is done.
-        if self.dialog.is_some()
+    /// Whether something acts on the rows on screen: a press, a double-click
+    /// with its second click to come, a drag, a menu or a dialog.
+    pub(super) fn rows_in_use(&self, ctx: &egui::Context) -> bool {
+        let double_click = ctx.options(|options| options.input_options.max_double_click_delay);
+        self.dialog.is_some()
             || egui::Popup::is_any_open(ctx)
             || egui::DragAndDrop::has_any_payload(ctx)
-            || ctx.input(|input| input.pointer.any_down() || input.pointer.any_released())
-        {
-            return;
-        }
+            || ctx.input(|input| {
+                input.pointer.any_down()
+                    || f64::from(input.pointer.time_since_last_click()) < double_click
+            })
+    }
+
+    /// Puts the changed playlist in the page's place.
+    fn show_fresh_playlist(&mut self, id: &str) {
         let Some(page) = self.playlist_pages.get_mut(id) else {
             return;
         };
@@ -205,8 +216,9 @@ impl App {
             playlist.images = std::mem::take(&mut held.images);
         }
         page.playlist = Loadable::Loaded(playlist);
-        if page.items.items != rows {
-            let held = std::mem::take(&mut page.items.items);
+        let held = (page.items.items != rows).then(|| std::mem::take(&mut page.items.items));
+        self.note_saved(starred_flags(&rows));
+        if let Some(held) = held {
             self.take_whole_playlist(id, rows);
             self.store_whole_playlist(id);
             self.keep_picked_songs(id, &held);
@@ -215,7 +227,7 @@ impl App {
 
     /// Finds the songs picked in a playlist's list as it was, `held`, in the
     /// one that took its place, for the table to pick when it next draws.
-    fn keep_picked_songs(&mut self, id: &str, held: &[PlaylistItem]) {
+    pub(super) fn keep_picked_songs(&mut self, id: &str, held: &[PlaylistItem]) {
         let key = Page::Playlist(id.to_string());
         if let Some(picked) = self.picked_places(&key) {
             let places = places_of(held, &self.playlist_pages[id].items.items, &picked);
@@ -224,10 +236,10 @@ impl App {
     }
 
     /// The places in its list of the rows picked on a playlist's page.
-    fn picked_places(&self, key: &Page) -> Option<HashSet<usize>> {
+    pub(super) fn picked_places(&self, key: &Page) -> Option<BTreeSet<usize>> {
         let (_, view, picked) = self.selection.as_ref().filter(|(page, ..)| page == key)?;
         if view == MOVED_ROWS {
-            return Some(picked.rows.iter().copied().collect());
+            return Some(picked.rows.clone());
         }
         let (_, drawn) = self.drawn_rows.as_ref().filter(|(page, _)| page == key)?;
         let place = |row: &usize| drawn.get(*row).copied();
@@ -284,8 +296,8 @@ fn song_uri(row: &PlaylistItem) -> Option<&str> {
 fn places_of(
     old: &[PlaylistItem],
     new: &[PlaylistItem],
-    picked: &HashSet<usize>,
-) -> std::collections::BTreeSet<usize> {
+    picked: &BTreeSet<usize>,
+) -> BTreeSet<usize> {
     let mut copies: HashMap<Option<&str>, std::collections::VecDeque<usize>> = HashMap::new();
     for (place, row) in new.iter().enumerate() {
         copies.entry(song_uri(row)).or_default().push_back(place);

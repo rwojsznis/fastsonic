@@ -656,8 +656,9 @@ pub struct PlaylistPage {
     pub tail_checked: bool,
     /// Whether the complete disk cache matches the live snapshot.
     pub cache_complete: bool,
-    /// Items read from disk, waiting for the live snapshot to confirm.
-    pub pending_cache: Option<(String, Vec<PlaylistItem>)>,
+    /// The songs saved on disk, shown until the server confirms them or its
+    /// own are in.
+    pub pending_cache: Option<SavedPlaylist>,
     /// Edits sent and not yet answered. Until the last answer, a read of
     /// the rows could come from before them, so none is asked for or taken.
     pub pending_writes: usize,
@@ -668,6 +669,34 @@ pub struct PlaylistPage {
     pub listed: Option<Playlist>,
     /// The changed list, until the page can show it.
     pub fresh: Option<FreshPlaylist>,
+}
+
+/// A playlist's songs as the disk holds them, before the server has said
+/// whether they are still its songs.
+#[derive(Clone, Debug)]
+pub struct SavedPlaylist {
+    /// The version of the playlist they were saved from.
+    pub snapshot: String,
+    pub rows: Vec<PlaylistItem>,
+    /// What playing one of them plays: the list on screen.
+    pub uris: Arc<[String]>,
+    /// What their table is drawn under, unlike any other rows of the page.
+    pub revision: u64,
+}
+
+impl SavedPlaylist {
+    pub fn new(snapshot: String, rows: Vec<PlaylistItem>, revision: u64) -> Self {
+        let uris = rows
+            .iter()
+            .filter_map(|row| Some(row.playable()?.uri().to_string()))
+            .collect();
+        Self {
+            snapshot,
+            rows,
+            uris,
+            revision,
+        }
+    }
 }
 
 /// A playlist read again, whole, because it changed on the server.

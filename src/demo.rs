@@ -3440,6 +3440,85 @@ mod tests {
         app.backend.shutdown();
     }
 
+    /// While the server has not said what a playlist holds, because it is
+    /// slow or cannot be reached, the songs saved on disk show. They play as
+    /// the list on screen, and nothing offers to edit them or asks for more.
+    #[test]
+    fn a_playlists_saved_songs_show_and_play_until_the_server_answers() {
+        use crate::model::{PagedList, RowContext, SavedPlaylist};
+        use egui::accesskit::{Action as AccessibleAction, Role};
+        let (ctx, mut app) = accessible_app("saved-playlist-songs");
+        let details = app.playlist_pages["pl1"].playlist.clone();
+        let rows = app.playlist_pages["pl1"].items.items[..3].to_vec();
+        let last = rows[2].playable().unwrap().clone();
+        let label = format!("Play {}, {}", last.name(), last.subtitle());
+        let render = |app: &mut App, events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 2200.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| loading_playlist(app, ui),
+            );
+            output.textures_delta.clear();
+            output.platform_output.accesskit_update.unwrap()
+        };
+        let no_answer = || Some("The server did not answer".to_string());
+        for (details, error) in [
+            (Loadable::Loading, None),
+            (Loadable::Failed(no_answer().unwrap()), None),
+            (details.clone(), None),
+            (details, no_answer()),
+        ] {
+            let failed = error.is_some() || matches!(details, Loadable::Failed(_));
+            let page = app.playlist_pages.get_mut("pl1").unwrap();
+            page.playlist = details;
+            page.items = PagedList::default();
+            page.items.loading = error.is_none();
+            page.items.error = error;
+            page.pending_cache = Some(SavedPlaylist::new("saved".into(), rows.clone(), u64::MAX));
+            app.actions.clear();
+            render(&mut app, vec![]);
+            let tree = render(&mut app, vec![]);
+            let row = accessible_node(&tree, &label, Role::Button);
+            let asks = tree
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Retry"));
+            assert_eq!(asks, failed);
+            assert!(loading_skeletons(&ctx, &mut app, loading_playlist).is_empty());
+            assert!(app.actions.is_empty(), "asks for nothing by itself");
+
+            render(
+                &mut app,
+                vec![accessible_action(row, AccessibleAction::Click, None)],
+            );
+            let [
+                crate::model::Action::PlayFromRow {
+                    context:
+                        RowContext::View {
+                            uris,
+                            context_uri,
+                            editable_playlist: None,
+                        },
+                    uri,
+                    index: 2,
+                },
+            ] = &app.actions[..]
+            else {
+                panic!("the row does not play the list on screen");
+            };
+            assert_eq!(uris.len(), 3);
+            assert_eq!((&uris[2], uri.as_str()), (uri, last.uri()));
+            assert_eq!(*context_uri, playlist_uri("pl1"));
+        }
+        app.backend.shutdown();
+    }
+
     /// A playlist that changed elsewhere shows its new rows in the view the
     /// listener has of it: the same filter, sort and scroll position, and
     /// the same songs picked, wherever they are now.

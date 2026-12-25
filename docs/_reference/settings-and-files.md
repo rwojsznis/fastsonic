@@ -150,9 +150,10 @@ to stand in for a page's cover while it loads, are kept in memory; nothing
 about them is written to disk beyond the thumbnail itself.
 
 A playlist read in full is kept in the playlist cache under the server's
-`changed` time. Opening it again shows the cached songs at once only if that
-time still matches and the cache holds as many songs as the server counts;
-otherwise the cache is dropped and the songs load from the server. Each
+`changed` time. Opening it again shows the cached songs at once, and they play
+as the list on screen while the server is slow or cannot be reached. You can
+move and remove them once that time still matches and the cache holds as many
+songs as the server counts; otherwise the server's songs replace them. Each
 playlist is one file named after the server's id for it; an id holding
 anything but letters, digits, dots, dashes and underscores is written in
 hexadecimal behind a `~`, so every file system accepts the name.

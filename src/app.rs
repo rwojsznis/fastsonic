@@ -544,6 +544,9 @@ pub struct App {
     pub selection: Option<(Page, String, RowSelection)>,
     /// Which of its page's items each row of the last table drawn showed.
     pub drawn_rows: Option<(Page, std::sync::Arc<[usize]>)>,
+    /// Whether something acts on the rows on screen, which then stay as they
+    /// are until it is done.
+    rows_held: bool,
     pub table_sorts: HashMap<Page, TableSort>,
     /// User ids resolved to display names; `None` while unknown, so an id
     /// is asked about only once per run.
@@ -849,6 +852,7 @@ impl App {
             motion: crate::motion::Motion::default(),
             selection: None,
             drawn_rows: None,
+            rows_held: false,
             table_sorts: session
                 .sorts
                 .iter()
@@ -1872,8 +1876,16 @@ impl App {
                     if self.account_id.as_deref() != Some(account_id.as_str()) {
                         continue;
                     }
+                    // A heart changes without its playlist changing, so the
+                    // saved ones only stand in for those not known yet.
+                    for (uri, flag) in starred_flags(&items) {
+                        self.saved.entry(uri).or_insert(flag);
+                    }
+                    self.load_generation += 1;
+                    // Counted down from the top, where no list's own is.
+                    let revision = u64::MAX - self.load_generation;
                     if let Some(page) = self.playlist_pages.get_mut(&id) {
-                        page.pending_cache = Some((snapshot, items));
+                        page.pending_cache = Some(SavedPlaylist::new(snapshot, items, revision));
                     }
                     self.try_adopt_playlist_cache(&id);
                 }
@@ -3831,8 +3843,9 @@ impl App {
                         offset: 0,
                         generation,
                     });
-                    // The disk may hold the whole list already; it is
-                    // adopted only if the backend snapshot still matches.
+                    // The disk may hold the whole list already. It shows
+                    // until the server answers, and is adopted only if the
+                    // backend snapshot still matches.
                     self.backend
                         .send(Command::LoadPlaylistCache { id: id.clone() });
                 }
@@ -4105,7 +4118,11 @@ impl App {
                     playlist.generation = self.load_generation;
                     playlist.items.loading = true;
                     playlist.cache_complete = false;
-                    playlist.pending_cache = None;
+                    // Retrying a list that never came leaves the saved songs
+                    // up, as Refresh does the rows it reads again.
+                    if playlist.items.total.is_some() {
+                        playlist.pending_cache = None;
+                    }
                     playlist.checked_at = None;
                     self.backend.api(ApiRequest::Playlist {
                         id: id.clone(),
@@ -4567,7 +4584,7 @@ impl App {
                 if let Some(page) = self.playlist_pages.get_mut(&id) {
                     page.playlist.refresh(result);
                 }
-                self.try_adopt_playlist_cache(&id);
+                self.settle_saved_playlist(&id);
             }
             ApiResponse::PlaylistItems {
                 id,
@@ -4596,10 +4613,11 @@ impl App {
                 let mut adders: Vec<String> = Vec::new();
                 if let Some(page) = self.playlist_pages.get_mut(&id) {
                     match result {
-                        _ if page.cache_complete => {
-                            // A page in flight from before the list was
-                            // taken whole, from the disk or a check.
-                        }
+                        // A page in flight from before the list was taken
+                        // whole, from the disk or a check. The disk's copy
+                        // may hold older hearts.
+                        Ok(items) if page.cache_complete => flags = starred_flags(&items.items),
+                        Err(_) if page.cache_complete => {}
                         Ok(items) => {
                             flags = starred_flags(&items.items);
                             adders = items
@@ -4631,6 +4649,7 @@ impl App {
                 }
                 self.note_saved(flags);
                 self.request_user_names(adders);
+                self.settle_saved_playlist(&id);
                 self.settle_playlist_edits(&id);
                 if self
                     .playlist_pages
@@ -5427,40 +5446,52 @@ impl App {
         self.optimistic_playing = Some((true, Instant::now()));
     }
 
+    /// Settles what becomes of a playlist's saved songs after the server
+    /// said something about it, once nothing acts on them on screen.
+    fn settle_saved_playlist(&mut self, id: &str) {
+        let shown = matches!(self.page(), Page::Playlist(open) if open == id);
+        if !(shown && self.rows_held)
+            && let Some(saved) = self.try_adopt_playlist_cache(id)
+        {
+            self.keep_picked_songs(id, &saved.rows);
+        }
+    }
+
     /// Adopt a playlist's disk cache once both it and the live playlist
     /// are here, the backend snapshot still matches and the cache holds as
-    /// many songs as the server counts; anything else is discarded, never
-    /// shown.
-    fn try_adopt_playlist_cache(&mut self, id: &str) {
-        let Some(page) = self.playlist_pages.get_mut(id) else {
-            return;
-        };
+    /// many songs as the server counts. Any other is never taken for the
+    /// list: it is let go, and answered here, once the server's rows are in.
+    fn try_adopt_playlist_cache(&mut self, id: &str) -> Option<SavedPlaylist> {
+        let page = self.playlist_pages.get_mut(id)?;
         // A cache read before an edit still on its way is older than the
         // rows on screen.
         if page.pending_writes > 0 {
-            page.pending_cache = None;
-            return;
+            return page.pending_cache.take();
         }
-        let Some((snapshot_now, total)) = page
-            .playlist
-            .get()
-            .and_then(|playlist| Some((playlist.snapshot_id.clone()?, playlist.track_total())))
-        else {
-            return;
-        };
-        let Some((held, items)) = page.pending_cache.take() else {
-            return;
-        };
+        let playlist = page.playlist.get()?;
+        let saved = page.pending_cache.take()?;
         // `changed` moves with every edit, but only to the second; a cache
         // with the wrong number of songs cannot be the list. A playlist
         // changed since makes the cache history, and the live request
         // establishes the rows and their order.
-        if held == snapshot_now
-            && items.len() == total as usize
+        if playlist.snapshot_id.as_ref() == Some(&saved.snapshot)
+            && playlist.track_total() as usize == saved.rows.len()
             && !page.items.is_complete()
             && !page.cache_complete
         {
-            self.take_whole_playlist(id, items);
+            let key = Page::Playlist(id.to_string());
+            let picked = self.picked_places(&key);
+            self.take_whole_playlist(id, saved.rows);
+            if let Some(picked) = picked {
+                // The rows are in the places they had.
+                self.pick_rows(&key, MOVED_ROWS, picked);
+            }
+            None
+        } else if page.items.total.is_none() {
+            page.pending_cache = Some(saved);
+            None
+        } else {
+            Some(saved)
         }
     }
 
@@ -5470,7 +5501,6 @@ impl App {
         let Some(page) = self.playlist_pages.get_mut(id) else {
             return;
         };
-        let flags = starred_flags(&items);
         let adders: Vec<String> = items
             .iter()
             .filter_map(|item| item.added_by.as_ref()?.id.clone())
@@ -5479,7 +5509,6 @@ impl App {
         page.contributors.extend(adders.iter().cloned());
         page.items.set_cached(items);
         page.cache_complete = true;
-        self.note_saved(flags);
         self.request_user_names(adders);
         self.settle_playlist_edits(id);
     }
@@ -7311,6 +7340,7 @@ impl App {
             self.scroll_lock = None;
         }
         self.handle_control_commands();
+        self.rows_held = self.rows_in_use(ctx);
         self.handle_events();
         self.handle_media_commands();
         self.sync_motion(ctx);
@@ -14661,6 +14691,18 @@ mod tests {
             .collect()
     }
 
+    fn song_rows(uris: &[&str]) -> Vec<crate::api::models::PlaylistItem> {
+        uris.iter()
+            .map(|uri| crate::api::models::PlaylistItem {
+                item: Some(PlayableItem::Track(Track {
+                    uri: (*uri).into(),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            })
+            .collect()
+    }
+
     /// A whole read of a playlist's rows, as the server answers it.
     fn playlist_rows(id: &str, generation: u64, uris: &[&str]) -> ApiResponse {
         ApiResponse::PlaylistItems {
@@ -14668,16 +14710,7 @@ mod tests {
             offset: 0,
             generation,
             result: Ok(crate::api::models::Page {
-                items: uris
-                    .iter()
-                    .map(|uri| crate::api::models::PlaylistItem {
-                        item: Some(PlayableItem::Track(Track {
-                            uri: (*uri).into(),
-                            ..Default::default()
-                        })),
-                        ..Default::default()
-                    })
-                    .collect(),
+                items: song_rows(uris),
                 total: uris.len() as u32,
                 ..Default::default()
             }),
@@ -14937,8 +14970,9 @@ mod tests {
         }
     }
 
-    /// An app showing "mix", which came in at the time answered here.
-    fn app_showing_mix(songs: &[&str]) -> (App, egui::Context, Instant) {
+    /// An app that has just opened "mix", signed in as "me" to a server
+    /// that answers only what a test says.
+    fn app_opening_mix() -> App {
         let mut app = headless_app();
         app.backend.set_offline(true);
         app.auth = AuthStatus::Connected {
@@ -14949,6 +14983,12 @@ mod tests {
             ..Default::default()
         });
         app.open(Page::Playlist("mix".into()));
+        app
+    }
+
+    /// An app showing "mix", which came in at the time answered here.
+    fn app_showing_mix(songs: &[&str]) -> (App, egui::Context, Instant) {
+        let mut app = app_opening_mix();
         let generation = app.playlist_pages["mix"].generation;
         app.handle_api(ApiResponse::Playlist {
             id: "mix".into(),
@@ -14999,15 +15039,10 @@ mod tests {
     }
 
     fn answer_mix_read(app: &mut App, read: Playlist, songs: &[&str]) {
-        let generation = app.playlist_pages["mix"].generation;
-        let ApiResponse::PlaylistItems { result, .. } = playlist_rows("mix", generation, songs)
-        else {
-            unreachable!()
-        };
         app.handle_api(ApiResponse::WholePlaylist {
             id: "mix".into(),
-            generation,
-            result: Ok((read, result.unwrap().items)),
+            generation: app.playlist_pages["mix"].generation,
+            result: Ok((read, song_rows(songs))),
         });
     }
 
@@ -15300,10 +15335,14 @@ mod tests {
         }
     }
 
-    /// The rows wait for a press, a drag, a menu or a dialog that began over
-    /// the ones on screen, and take their place once it is done.
+    /// The rows wait for a press, a double-click, a drag, a menu or a dialog
+    /// that began over the ones on screen, and take their place once it is
+    /// done, whether the ones on screen came from the server or the disk.
     #[test]
     fn a_changed_playlist_waits_for_what_acts_on_its_rows() {
+        fn frame(ctx: &egui::Context, input: egui::RawInput) {
+            ctx.run_ui(input, |_| {}).textures_delta.clear();
+        }
         fn press(ctx: &egui::Context, pressed: bool) {
             let press = egui::Event::PointerButton {
                 pos: egui::Pos2::ZERO,
@@ -15311,14 +15350,27 @@ mod tests {
                 pressed,
                 modifiers: egui::Modifiers::NONE,
             };
-            let input = egui::RawInput {
-                events: vec![egui::Event::PointerMoved(egui::Pos2::ZERO), press],
-                ..Default::default()
-            };
-            ctx.run_ui(input, |_| {}).textures_delta.clear();
+            let events = vec![egui::Event::PointerMoved(egui::Pos2::ZERO), press];
+            frame(
+                ctx,
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+            );
+        }
+        fn later(ctx: &egui::Context) {
+            let time = Some(60.0);
+            frame(
+                ctx,
+                egui::RawInput {
+                    time,
+                    ..Default::default()
+                },
+            );
         }
         type Hold = fn(&mut App, &egui::Context);
-        let holds: [(&str, Hold, Hold); 4] = [
+        let holds: [(&str, Hold, Hold); 5] = [
             (
                 "a drag",
                 |_, ctx| egui::DragAndDrop::set_payload(ctx, 1_u32),
@@ -15338,12 +15390,17 @@ mod tests {
                 "a press",
                 |_, ctx| press(ctx, true),
                 |_, ctx| {
-                    // The frame of the release is when the click counts.
                     press(ctx, false);
-                    ctx.run_ui(egui::RawInput::default(), |_| {})
-                        .textures_delta
-                        .clear();
+                    later(ctx);
                 },
+            ),
+            (
+                "the first of two clicks",
+                |_, ctx| {
+                    press(ctx, true);
+                    press(ctx, false);
+                },
+                |_, ctx| later(ctx),
             ),
         ];
         for (name, hold, release) in holds {
@@ -15351,6 +15408,8 @@ mod tests {
             app.poll_open_playlist(&ctx, start + PLAYLIST_CHECK);
             answer_mix_check(&mut app, mix("tuesday", 1));
             answer_mix_read(&mut app, mix("tuesday", 1), &["sonic:track:new"]);
+            app.playlist_pages.get_mut("mix").unwrap().pending_cache =
+                Some(SavedPlaylist::new("saved".into(), Vec::new(), 1));
             hold(&mut app, &ctx);
             app.poll_open_playlist(&ctx, start + PLAYLIST_CHECK);
             assert_eq!(
@@ -15358,6 +15417,7 @@ mod tests {
                 ["sonic:track:old"],
                 "{name}"
             );
+            assert!(app.playlist_pages["mix"].pending_cache.is_some(), "{name}");
             release(&mut app, &ctx);
             app.poll_open_playlist(&ctx, start + PLAYLIST_CHECK);
             assert_eq!(
@@ -15365,6 +15425,7 @@ mod tests {
                 ["sonic:track:new"],
                 "after {name}"
             );
+            assert!(app.playlist_pages["mix"].pending_cache.is_none(), "{name}");
             app.backend.shutdown();
         }
     }
@@ -15539,41 +15600,164 @@ mod tests {
     }
 
     /// A playlist cache whose snapshot matches but whose song count does not
-    /// is not the list, so it is dropped and the live rows decide; one that
-    /// agrees on both is adopted whole.
+    /// is not the list, so it is never taken for it, and the live rows
+    /// replace it; one that agrees on both is adopted whole.
     #[test]
     fn a_playlist_cache_must_match_the_server_song_count() {
-        use crate::api::models::{PlaylistItem, TrackCount};
-        let row = |uri: &str| PlaylistItem {
-            item: Some(PlayableItem::Track(Track {
-                uri: uri.into(),
-                ..Default::default()
-            })),
-            ..Default::default()
-        };
-        for (cached, adopted) in [(4, false), (3, true)] {
+        let cached = ["sonic:track:cached"; 4];
+        let live = ["sonic:track:a", "sonic:track:b", "sonic:track:c"];
+        for (count, adopted) in [(4, false), (3, true)] {
+            let cached = &cached[..count];
             let mut app = headless_app();
             app.playlist_pages.insert(
                 "mix".into(),
                 PlaylistPage {
-                    playlist: Loadable::Loaded(crate::api::models::Playlist {
-                        id: "mix".into(),
-                        snapshot_id: Some("same-revision".into()),
-                        items_count: Some(TrackCount { total: 3 }),
-                        ..Default::default()
-                    }),
-                    pending_cache: Some((
-                        "same-revision".into(),
-                        vec![row("sonic:track:cached"); cached],
-                    )),
+                    playlist: Loadable::Loaded(mix("monday", 3)),
+                    pending_cache: Some(SavedPlaylist::new("monday".into(), song_rows(cached), 1)),
                     ..Default::default()
                 },
             );
             app.try_adopt_playlist_cache("mix");
             let page = &app.playlist_pages["mix"];
-            assert_eq!(page.cache_complete, adopted, "{cached} cached songs");
+            assert_eq!(page.cache_complete, adopted, "{count} cached songs");
             assert_eq!(page.items.items.len(), if adopted { 3 } else { 0 });
-            assert!(page.pending_cache.is_none());
+            assert_eq!(page.pending_cache.is_none(), adopted);
+
+            app.handle_api(playlist_rows("mix", 0, &live));
+            let shown = if adopted { cached } else { &live[..] };
+            assert_eq!(shown_playlist_rows(&app, "mix"), shown);
+            assert!(app.playlist_pages["mix"].pending_cache.is_none());
+            app.backend.shutdown();
+        }
+    }
+
+    /// Saved songs show the hearts they were saved with, except where this
+    /// session knows better: it changed one, or the server's answer says so.
+    #[test]
+    fn saved_songs_show_their_hearts_until_the_server_says_otherwise() {
+        let hearted = |uris: &[&str], hearted: bool| {
+            let mut rows = song_rows(uris);
+            for row in &mut rows {
+                let Some(PlayableItem::Track(track)) = &mut row.item else {
+                    unreachable!()
+                };
+                track.starred = Some(hearted);
+            }
+            rows
+        };
+        let songs = ["sonic:track:a", "sonic:track:b", "sonic:track:c"];
+        let mut app = app_opening_mix();
+        app.account_id = Some("me".into());
+        app.saved.insert(songs[1].into(), false);
+        app.handle_backend_events(vec![Event::PlaylistCache {
+            account_id: "me".into(),
+            id: "mix".into(),
+            snapshot: "monday".into(),
+            items: hearted(&songs, true),
+        }]);
+        let hearts = |app: &App| songs.map(|song| app.is_saved(song).unwrap());
+        assert_eq!(hearts(&app), [true, false, true]);
+
+        let generation = app.playlist_pages["mix"].generation;
+        app.handle_api(ApiResponse::Playlist {
+            id: "mix".into(),
+            generation,
+            result: Ok(mix("monday", 3)),
+        });
+        assert!(app.playlist_pages["mix"].cache_complete);
+        assert_eq!(hearts(&app), [true, false, true], "confirmed");
+        app.handle_api(ApiResponse::PlaylistItems {
+            id: "mix".into(),
+            offset: 0,
+            generation,
+            result: Ok(crate::api::models::Page {
+                items: hearted(&songs[..1], false),
+                total: 3,
+                ..Default::default()
+            }),
+        });
+        assert_eq!(hearts(&app), [false, false, true], "one changed elsewhere");
+        assert_eq!(shown_playlist_rows(&app, "mix"), songs);
+        app.handle_api(ApiResponse::WholePlaylist {
+            id: "mix".into(),
+            generation,
+            result: Ok((mix("monday", 3), hearted(&songs, true))),
+        });
+        app.poll_open_playlist(&egui::Context::default(), Instant::now());
+        assert_eq!(hearts(&app), [true; 3], "as a check found them");
+        app.backend.shutdown();
+    }
+
+    /// Saved songs that come once the server's are in change nothing when
+    /// they are not the same list: not the rows, nor which are picked.
+    #[test]
+    fn saved_songs_that_come_late_are_dropped() {
+        let songs = ["sonic:track:a", "sonic:track:b"];
+        let (mut app, ..) = app_showing_mix(&songs);
+        app.account_id = Some("me".into());
+        let key = Page::Playlist("mix".into());
+        app.drawn_rows = Some((key.clone(), [0, 1].into()));
+        app.pick_rows(&key, "the server's", [1].into());
+        app.handle_backend_events(vec![Event::PlaylistCache {
+            account_id: "me".into(),
+            id: "mix".into(),
+            snapshot: "sunday".into(),
+            items: song_rows(&["sonic:track:b", "sonic:track:a"]),
+        }]);
+        assert!(app.playlist_pages["mix"].pending_cache.is_none());
+        assert_eq!(shown_playlist_rows(&app, "mix"), songs);
+        assert_eq!(app.picked_rows(&key), Some(&[1].into()));
+        app.backend.shutdown();
+    }
+
+    /// A playlist on screen shows the songs saved on disk until the server
+    /// says what it holds, also when it is asked again after a failure. A
+    /// song picked meanwhile stays picked, whether the server confirms the
+    /// saved ones or its own take their place.
+    #[test]
+    fn saved_songs_stay_until_the_server_answers_and_keep_their_picks() {
+        let saved = ["sonic:track:a", "sonic:track:b"];
+        let changed = ["sonic:track:new", "sonic:track:b", "sonic:track:a"];
+        for (snapshot, live, picked) in [("monday", &saved[..], 0), ("tuesday", &changed[..], 2)] {
+            let mut app = app_opening_mix();
+            app.account_id = Some("me".into());
+            let key = Page::Playlist("mix".into());
+            app.handle_backend_events(vec![Event::PlaylistCache {
+                account_id: "me".into(),
+                id: "mix".into(),
+                snapshot: "monday".into(),
+                items: song_rows(&saved),
+            }]);
+            app.drawn_rows = Some((key.clone(), [0, 1].into()));
+            app.pick_rows(&key, "the saved ones", [0].into());
+            let ctx = egui::Context::default();
+            let shows_saved = |app: &mut App| {
+                app.poll_open_playlist(&ctx, Instant::now());
+                app.playlist_pages["mix"].pending_cache.is_some()
+            };
+            let details = |app: &mut App, result| {
+                app.handle_api(ApiResponse::Playlist {
+                    id: "mix".into(),
+                    generation: app.playlist_pages["mix"].generation,
+                    result,
+                });
+            };
+            assert!(shows_saved(&mut app));
+            details(&mut app, Err(crate::api::subsonic::ApiError::NotSignedIn));
+            assert!(shows_saved(&mut app), "the server cannot say");
+            app.apply(Action::Reload(key.clone()), &ctx);
+            assert!(shows_saved(&mut app), "it is asked again");
+
+            app.rows_held = true;
+            details(&mut app, Ok(mix(snapshot, live.len())));
+            assert!(app.playlist_pages["mix"].pending_cache.is_some(), "pressed");
+            assert_eq!(shows_saved(&mut app), snapshot != "monday");
+            let generation = app.playlist_pages["mix"].generation;
+            app.handle_api(playlist_rows("mix", generation, live));
+            assert!(!shows_saved(&mut app), "the server's songs are in");
+            assert_eq!(shown_playlist_rows(&app, "mix"), live);
+            assert_eq!(app.picked_rows(&key), Some(&[picked].into()));
+            app.backend.shutdown();
         }
     }
 

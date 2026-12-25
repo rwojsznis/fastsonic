@@ -1367,13 +1367,12 @@ fn total_duration(items: &[TableItem]) -> u64 {
 }
 
 fn items_of(
-    list: &PagedList<crate::api::models::PlaylistItem>,
+    rows: &[crate::api::models::PlaylistItem],
     owner_id: Option<&str>,
     owner_name: &str,
     names: &std::collections::HashMap<String, Option<String>>,
 ) -> Vec<TableItem> {
-    list.items
-        .iter()
+    rows.iter()
         .filter_map(|item| {
             let playable = item.playable().cloned()?;
             let adder = item
@@ -1472,10 +1471,17 @@ pub fn playlist(app: &mut App, ui: &mut egui::Ui, id: &str) {
     });
     let palette = app.palette;
     let user_id = app.user_id().unwrap_or("").to_string();
+    let saved = page
+        .pending_cache
+        .as_ref()
+        .filter(|saved| !saved.rows.is_empty());
     match &page.playlist {
         Loadable::Loaded(playlist) => {
             let generation = page.generation;
-            let revision = page.items.revision;
+            let (rows, revision) = match saved {
+                Some(saved) => (&saved.rows, saved.revision),
+                None => (&page.items.items, page.items.revision),
+            };
             let names = app.user_names_revision;
             let key = Page::Playlist(id.to_string());
             let items = if let Some(items) = table_items_hit(app, &key, generation, revision, names)
@@ -1483,14 +1489,14 @@ pub fn playlist(app: &mut App, ui: &mut egui::Ui, id: &str) {
                 items
             } else {
                 let rows = items_of(
-                    &page.items,
+                    rows,
                     playlist.owner.id.as_deref(),
                     playlist.owner_name(),
                     &app.user_names,
                 );
                 remember_table_items(app, key, generation, revision, names, rows)
             };
-            let count = playlist.track_total().max(items.len() as u32);
+            let count = playlist.track_total().max(page.items.items.len() as u32);
             let owner_id = playlist.owner.id.as_deref();
             let others = page
                 .contributors
@@ -1547,7 +1553,7 @@ pub fn playlist(app: &mut App, ui: &mut egui::Ui, id: &str) {
                 &items,
                 &needle,
                 sort,
-                page.items.revision,
+                revision,
             );
             let view_play = table_view.view_uris.as_ref().map(Arc::clone);
             actions_row(
@@ -1561,45 +1567,104 @@ pub fn playlist(app: &mut App, ui: &mut egui::Ui, id: &str) {
                 ),
                 Some(&mut page.filter),
             );
-            let editable = (owned || playlist.collaborative)
-                .then(|| (playlist.id.clone(), playlist.snapshot_id.clone()));
-            table(
-                app,
-                ui,
-                Table {
-                    items: &items,
-                    context: RowContext::Context {
-                        uri: playlist.uri.clone(),
-                        editable_playlist: editable,
+            if let Some(saved) = saved {
+                if let Some(error) = &page.items.error {
+                    widgets::error_row(ui, app, error, Some(Page::Playlist(id.to_string())));
+                }
+                saved_playlist_rows(app, ui, id, generation, saved, &page.filter);
+            } else {
+                let editable = (owned || playlist.collaborative)
+                    .then(|| (playlist.id.clone(), playlist.snapshot_id.clone()));
+                table(
+                    app,
+                    ui,
+                    Table {
+                        items: &items,
+                        context: RowContext::Context {
+                            uri: playlist.uri.clone(),
+                            editable_playlist: editable,
+                        },
+                        show_album: true,
+                        show_cover: true,
+                        show_added: false,
+                        show_added_by: made_together,
+                        page: Page::Playlist(id.to_string()),
+                        // A new playlist's rows are read once the songs it was
+                        // created with are in; until then it is not empty.
+                        loading: page.items.loading
+                            || (items.is_empty()
+                                && !page.items.loaded_once
+                                && page.pending_writes > 0),
+                        error: page.items.error.as_deref(),
+                        can_load_more: page.items.can_load_more(),
+                        filter: &page.filter,
+                        items_revision: page.items.revision,
+                        disc_titles: &[],
                     },
-                    show_album: true,
-                    show_cover: true,
-                    show_added: false,
-                    show_added_by: made_together,
-                    page: Page::Playlist(id.to_string()),
-                    // A new playlist's rows are read once the songs it was
-                    // created with are in; until then it is not empty.
-                    loading: page.items.loading
-                        || (items.is_empty() && !page.items.loaded_once && page.pending_writes > 0),
-                    error: page.items.error.as_deref(),
-                    can_load_more: page.items.can_load_more(),
-                    filter: &page.filter,
-                    items_revision: page.items.revision,
-                    disc_titles: &[],
-                },
-            );
+                );
+            }
         }
         Loadable::Loading | Loadable::NotLoaded => {
             playlist_preview(app, ui, preview.as_deref(), &mut page.filter);
-            widgets::skeleton_rows(ui, &palette, 8);
+            match saved {
+                Some(saved) => {
+                    saved_playlist_rows(app, ui, id, page.generation, saved, &page.filter);
+                }
+                None => widgets::skeleton_rows(ui, &palette, 8),
+            }
         }
         Loadable::Failed(error) => {
             let error = error.clone();
             playlist_preview(app, ui, preview.as_deref(), &mut page.filter);
             widgets::error_row(ui, app, &error, Some(Page::Playlist(id.to_string())));
+            if let Some(saved) = saved {
+                saved_playlist_rows(app, ui, id, page.generation, saved, &page.filter);
+            }
         }
     }
     app.playlist_pages.insert(id.to_string(), page);
+}
+
+/// Draws the songs saved on disk, while the server has not said what is in
+/// the playlist. They can be read and played, as the list on screen, but
+/// nothing says that their places are the ones on the server, so none can be
+/// moved or removed, and no further page is asked for.
+fn saved_playlist_rows(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    id: &str,
+    generation: u64,
+    saved: &crate::model::SavedPlaylist,
+    filter: &str,
+) {
+    let key = Page::Playlist(id.to_string());
+    let names = app.user_names_revision;
+    let items = cached_table_items(app, key.clone(), generation, saved.revision, names, || {
+        items_of(&saved.rows, None, "", &std::collections::HashMap::new())
+    });
+    table(
+        app,
+        ui,
+        Table {
+            items: &items,
+            context: RowContext::View {
+                uris: Arc::clone(&saved.uris),
+                context_uri: convert::uri(convert::Kind::Playlist, id),
+                editable_playlist: None,
+            },
+            show_album: true,
+            show_cover: true,
+            show_added: false,
+            show_added_by: false,
+            page: key,
+            loading: false,
+            error: None,
+            can_load_more: false,
+            filter,
+            items_revision: saved.revision,
+            disc_titles: &[],
+        },
+    );
 }
 
 /// What a list already said about a playlist whose details are not here,
