@@ -282,41 +282,64 @@ jobs:
           path: dist/*.dmg
           if-no-files-found: error
 
-  # The Linux build packaged as a Flatpak bundle: the same binary, in the
+  # The Linux builds packaged as Flatpak bundles: the same binaries, in the
   # sandbox packaging/flatpak describes, so nothing compiles twice. Flathub
   # builds from source on its own machines, from the manifest beside it.
   flatpak:
-    name: Flatpak bundle
+    name: Flatpak bundle (${{ matrix.arch }})
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch: x86_64
+          # A native arm64 runner, so the bundle needs no emulation.
+          - os: ubuntu-24.04-arm
+            arch: aarch64
     container:
-      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-25.08
+      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-26.08
       options: --privileged
+    env:
+      TARGET: ${{ matrix.arch }}-unknown-linux-gnu
+      BUNDLE: fastsonic-${{ github.ref_name }}-${{ matrix.arch }}.flatpak
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
-          name: x86_64-unknown-linux-gnu
+          name: ${{ env.TARGET }}
           path: dist
       - name: Unpack the Linux build
         run: |
-          tar xzf dist/fastsonic-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu.tar.gz -C packaging/flatpak
-          mv packaging/flatpak/fastsonic-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu packaging/flatpak/built
+          tar xzf "dist/fastsonic-${GITHUB_REF_NAME}-${TARGET}.tar.gz" -C packaging/flatpak
+          mv "packaging/flatpak/fastsonic-${GITHUB_REF_NAME}-${TARGET}" packaging/flatpak/built
       - uses: flatpak/flatpak-github-actions/flatpak-builder@v6
         with:
           manifest-path: packaging/flatpak/io.github.rwojsznis.Fastsonic.bundle.yml
-          bundle: fastsonic-${{ github.ref_name }}-x86_64.flatpak
+          bundle: ${{ env.BUNDLE }}
+          arch: ${{ matrix.arch }}
           cache: false
           upload-artifact: false
+      # Install the bundle and run it on its own processor: the sandbox must
+      # start, and the binary must report the version being packaged.
+      - name: Run the installed Flatpak
+        shell: bash
+        run: |
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user --noninteractive "$BUNDLE"
+          reported="$(flatpak run io.github.rwojsznis.Fastsonic --version)"
+          echo "reported: $reported"
+          test "$reported" = "fastsonic ${GITHUB_REF_NAME#v}"
       - uses: actions/upload-artifact@v7
         with:
-          name: flatpak
+          name: flatpak-${{ matrix.arch }}
           path: "*.flatpak"
           if-no-files-found: error
 
   publish:
     name: GitHub release
-    # The bundle is welcome but not required: a Flatpak failure must not
+    # The bundles are welcome but not required: a Flatpak failure must not
     # hold the release.
     needs: [build, macos, flatpak]
     if: ${{ !cancelled() && needs.build.result == 'success' && needs.macos.result == 'success' }}
