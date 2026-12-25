@@ -15,8 +15,9 @@ been played.
 
 Point at a row of cards on Home, in Search or on an artist's page, or move
 into it with `Tab`, for a round arrow at each edge with more cards beyond it.
-A click moves the row a page. You can also drag the cards sideways, swipe on
-a trackpad, or hold `Shift` and turn the wheel.
+A click moves the row a page. You can also swipe on a trackpad, hold `Shift`
+and turn the wheel, or drag the cards sideways; dragging an album picks it up
+instead.
 
 Search covers the songs, albums, artists, and playlists indexed by your
 server. All shows up to 50 of each; choose Songs, Artists, Albums or
@@ -100,6 +101,11 @@ of another playlist you can edit to insert, or on Liked Songs to star every
 song. Dropped between the rows of its own playlist, it moves there together,
 in the playlist's order, and the selection clears. Dragging a row that is not
 picked carries that song alone.
+
+Drag an album the same way, by its cover on Home, in Search, on an artist's
+page or the Library's Albums page, by the cover or title of its own page, or by
+its name in a song row. All of its songs are added in the album's order, so on
+Liked Songs its last song ends up on top.
 
 ## Viewing cover artwork
 

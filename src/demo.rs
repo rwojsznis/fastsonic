@@ -8263,6 +8263,162 @@ mod tests {
         app.backend.shutdown();
     }
 
+    /// An album is picked up wherever its name is shown: on a tile, on a card
+    /// on Home, in Search, on its artist's page and in the Library, on its own
+    /// page, and in a song's row.
+    #[test]
+    fn an_album_is_picked_up_wherever_its_name_is_shown() {
+        use crate::ui::{artist, collection, home, library, search};
+        type View = fn(&mut App, &mut egui::Ui);
+        let (ctx, mut app) = accessible_app("album-pickup");
+        let album = app.album_pages["alb0"].album.get().unwrap().clone();
+        app.recent_contexts = vec![album.uri.clone()];
+        // How many times each view shows it. Home has a tile and a card on
+        // one shelf within the window.
+        let views: [(&str, usize, View); 6] = [
+            ("Home", 2, home::show),
+            ("Search", 1, search::show),
+            ("Artist", 1, |app, ui| artist::show(app, ui, "art0")),
+            ("Library", 1, |app, ui| library::show(app, ui, Page::Albums)),
+            ("Album", 1, |app, ui| collection::album(app, ui, "alb0")),
+            ("Playlist", 1, |app, ui| {
+                collection::playlist(app, ui, "pl1")
+            }),
+        ];
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for (name, at_least, view) in views {
+            view_frame(&ctx, &mut app, vec![], view);
+            let shown: Vec<egui::Pos2> = view_frame(&ctx, &mut app, vec![], view)
+                .iter()
+                .filter(|(text, _)| *text == album.name)
+                .map(|(_, rect)| rect.center())
+                .collect();
+            assert!(shown.len() >= at_least, "{name} shows it at {shown:?}");
+            for start in shown {
+                let over = vec![egui::Event::PointerMoved(start)];
+                view_frame(&ctx, &mut app, over, view);
+                view_frame(&ctx, &mut app, vec![press(start, true)], view);
+                let end = start + egui::vec2(20.0, 0.0);
+                let away = vec![egui::Event::PointerMoved(end)];
+                view_frame(&ctx, &mut app, away, view);
+                let held = egui::DragAndDrop::payload::<DragAlbum>(&ctx);
+                view_frame(&ctx, &mut app, vec![press(end, false)], view);
+                let held = held.unwrap_or_else(|| panic!("{name} at {start} carries nothing"));
+                assert_eq!((held.id.as_str(), &held.title), ("alb0", &album.name));
+            }
+        }
+        app.backend.shutdown();
+    }
+
+    /// Picks up what is at `from` and lets go of it at `to`.
+    fn drag_and_drop(ctx: &egui::Context, app: &mut App, from: egui::Pos2, to: egui::Pos2) {
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let away = from + egui::vec2(20.0, 0.0);
+        frame_events(ctx, app, vec![egui::Event::PointerMoved(from)]);
+        frame_events(ctx, app, vec![press(from, true)]);
+        frame_events(ctx, app, vec![egui::Event::PointerMoved(away)]);
+        frame_events(ctx, app, vec![egui::Event::PointerMoved(to)]);
+        frame_events(ctx, app, vec![press(to, false)]);
+    }
+
+    /// The middle of the topmost control called `label` beside the sidebar.
+    fn page_control(tree: &egui::accesskit::TreeUpdate, label: &str) -> egui::Pos2 {
+        let bounds = tree
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.label() == Some(label))
+            .filter_map(|(_, node)| node.bounds())
+            .filter(|bounds| bounds.x0 > 250.0)
+            .min_by(|a, b| a.y0.total_cmp(&b.y0))
+            .unwrap_or_else(|| panic!("no {label} on the page"));
+        egui::pos2(
+            (bounds.x0 + bounds.x1) as f32 / 2.0,
+            (bounds.y0 + bounds.y1) as f32 / 2.0,
+        )
+    }
+
+    /// The cover of an album's page dropped on the sidebar, a list or a grid,
+    /// adds the album's songs to the end of a playlist, or likes them.
+    /// Somebody else's playlist takes none.
+    #[test]
+    fn an_album_dropped_on_the_sidebar_adds_its_songs() {
+        use crate::backend::ApiRequest;
+        for grid in [false, true] {
+            let (ctx, mut app) = accessible_app("album-sidebar-drop");
+            app.settings.sidebar_grid = grid;
+            app.open(Page::Album("alb0".into()));
+            accessible_frame(&ctx, &mut app, vec![]);
+            let tree = accessible_frame(&ctx, &mut app, vec![]);
+            let cover = page_control(&tree, "Enlarge cover");
+            let tracks = &app.album_pages["alb0"].tracks.items;
+            let songs: Vec<String> = tracks.iter().map(|song| song.uri.clone()).collect();
+            app.backend.asked_api();
+            let mut drop_on = |label: &str| {
+                let row = sidebar_row(&tree, label).center();
+                drag_and_drop(&ctx, &mut app, cover, row);
+                app.backend.asked_api()
+            };
+            let asked = drop_on(PLAYLISTS[1].0);
+            assert!(
+                matches!(
+                    asked.as_slice(),
+                    [ApiRequest::AddToPlaylist { playlist_id, uris, position: None, .. }]
+                        if playlist_id == "pl1" && *uris == songs
+                ),
+                "{asked:?}"
+            );
+            let asked = drop_on("Liked Songs");
+            assert!(
+                matches!(
+                    asked.as_slice(),
+                    [ApiRequest::SetSaved { uris, saved: true }] if *uris == songs
+                ),
+                "{asked:?}"
+            );
+            assert_eq!(drop_on(PLAYLISTS[0].0).len(), 0);
+            app.backend.shutdown();
+        }
+    }
+
+    /// The album named in a song's row, dropped between the rows of an open
+    /// playlist, goes in there whole.
+    #[test]
+    fn an_album_dropped_between_playlist_songs_goes_in_there() {
+        let (ctx, mut app) = accessible_app("album-row-drop");
+        app.open(Page::Playlist("pl1".into()));
+        accessible_frame(&ctx, &mut app, vec![]);
+        let tree = accessible_frame(&ctx, &mut app, vec![]);
+        let order = |app: &App| -> Vec<String> {
+            let items = &app.playlist_pages["pl1"].items.items;
+            let songs = items.iter().filter_map(PlaylistItem::playable);
+            songs.map(|song| song.uri().to_string()).collect()
+        };
+        let mut expected = order(&app);
+        let name = app.playlist_pages["pl1"].items.items[0]
+            .playable()
+            .and_then(|PlayableItem::Track(song)| Some(song.album.as_ref()?.name.clone()))
+            .unwrap();
+        // The first row's album, dropped a row and a half further down.
+        let from = page_control(&tree, &name);
+        let to = from + egui::vec2(0.0, 1.4 * crate::theme::ROW_HEIGHT);
+        drag_and_drop(&ctx, &mut app, from, to);
+        let album = &app.album_pages["alb0"].tracks.items;
+        let songs: Vec<String> = album.iter().map(|song| song.uri.clone()).collect();
+        expected.splice(2..2, songs);
+        assert_eq!(order(&app), expected);
+        app.backend.shutdown();
+    }
+
     /// Picking rows with Cmd/Ctrl-click and dragging one of them carries
     /// the whole selection in the order shown, however it was picked, and
     /// each song's place in the playlist it leaves.

@@ -812,6 +812,37 @@ impl DragTrack {
     }
 }
 
+/// An album held during a drag, wherever its cover or name was picked up.
+#[derive(Clone, Debug)]
+pub struct DragAlbum {
+    pub id: String,
+    pub title: String,
+    /// Cover art for the drag preview.
+    pub image: Option<String>,
+}
+
+impl DragAlbum {
+    pub fn of(album: &Album) -> Self {
+        Self {
+            id: album.id.clone(),
+            title: album.name.clone(),
+            image: pick_image(&album.images, 64).map(str::to_string),
+        }
+    }
+}
+
+/// Where a dropped album's songs go.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AlbumTarget {
+    /// Before the row at `position` of a playlist, or at its end.
+    Playlist {
+        id: String,
+        name: String,
+        position: Option<u32>,
+    },
+    LikedSongs,
+}
+
 /// Sidebar entry held during a drag.
 #[derive(Clone, Debug)]
 pub struct DragEntry {
@@ -1055,6 +1086,11 @@ pub enum Action {
         playlist_id: String,
         position: u32,
         items: Vec<PlayableItem>,
+    },
+    /// Add every song of a dropped album, in the album's order.
+    AddAlbum {
+        album: DragAlbum,
+        target: AlbumTarget,
     },
     ShowDialog(Dialog),
     CloseDialog,

@@ -6,7 +6,7 @@ use egui::{Align, CornerRadius, Frame, Layout, Margin, Rect, Sense, Vec2, pos2, 
 
 use crate::api::models::pick_image;
 use crate::app::App;
-use crate::model::{Action, Dialog, DragEntry, DragTrack, Loadable, Page};
+use crate::model::{Action, AlbumTarget, Dialog, DragAlbum, DragEntry, DragTrack, Loadable, Page};
 use crate::settings::{LIKED_SONGS_KEY, LibraryShelf as Filter, LibrarySort};
 use crate::theme::{self, Icon, Palette};
 
@@ -427,8 +427,8 @@ fn grid_play_button(
     true
 }
 
-/// What a row and a card share once drawn: dragging it, dropping a song
-/// on it, opening it, its menu and middle-click autoscroll. A list row
+/// What a row and a card share once drawn: dragging it, dropping songs or
+/// an album on it, opening it, its menu and middle-click autoscroll. A list row
 /// also plays on a double click; a card has its play button for that.
 fn finish_entry_interaction(
     app: &mut App,
@@ -469,6 +469,24 @@ fn finish_entry_interaction(
                 uris: track.uris(),
             });
         }
+    }
+    if drop_allowed
+        && (entry.liked || entry.owned)
+        && egui::DragAndDrop::has_payload_of_type::<DragAlbum>(ui.ctx())
+        && let Some(album) = response.dnd_release_payload::<DragAlbum>()
+    {
+        let target = match &entry.page {
+            Page::Playlist(id) if !entry.liked => AlbumTarget::Playlist {
+                id: id.clone(),
+                name: entry.name.clone(),
+                position: None,
+            },
+            _ => AlbumTarget::LikedSongs,
+        };
+        app.actions.push(Action::AddAlbum {
+            album: DragAlbum::clone(&album),
+            target,
+        });
     }
     theme::focus_ring(ui, response);
     if response.clicked() && !cover_took_click {
@@ -992,7 +1010,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
             .auto_shrink([false, false]),
         egui::Vec2b::new(false, true),
         |ui| {
-            if egui::DragAndDrop::has_payload_of_type::<DragTrack>(ui.ctx())
+            if super::widgets::dragging_songs(ui.ctx())
                 || egui::DragAndDrop::has_payload_of_type::<DragEntry>(ui.ctx())
             {
                 super::widgets::scroll_during_drag(ui);
@@ -1044,9 +1062,9 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
             let pointer = ui.ctx().pointer_latest_pos().filter(|pos| {
                 ui.clip_rect().contains(*pos) && ui.rect_contains_pointer(ui.clip_rect())
             });
-            // Tracks may drop on Liked Songs or owned playlists.
-            let dragging_song = egui::DragAndDrop::has_payload_of_type::<DragTrack>(ui.ctx());
-            let drop_target = dragging_song
+            // Songs may drop on Liked Songs or owned playlists.
+            let dragging_songs = super::widgets::dragging_songs(ui.ctx());
+            let drop_target = dragging_songs
                 .then_some(pointer)
                 .flatten()
                 .map(|pos| ((pos.y - list_top) / row_height).floor())
@@ -1259,8 +1277,8 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
                             .image(palette.secondary, 13.0)
                             .paint_at(ui, icon_rect);
                     }
-                    // Rows that cannot take the song step back a little.
-                    if dragging_song && !droppable {
+                    // Rows that cannot take the songs step back a little.
+                    if dragging_songs && !droppable {
                         ui.painter().rect_filled(
                             rect,
                             CornerRadius::same(6),
@@ -1398,7 +1416,7 @@ fn library_grid(
             && ui.rect_contains_pointer(ui.clip_rect())
             && !grid_art.is_some_and(|art| art.contains(*pos))
     });
-    let dragging_song = egui::DragAndDrop::has_payload_of_type::<DragTrack>(ui.ctx());
+    let dragging_songs = super::widgets::dragging_songs(ui.ctx());
     let reordering = egui::DragAndDrop::has_payload_of_type::<DragEntry>(ui.ctx());
     let reorder_slot = reordering
         .then_some(pointer)
@@ -1515,17 +1533,17 @@ fn library_grid(
                                 Rect::from_center_size(pin_rect.center(), Vec2::splat(12.0)),
                             );
                         }
-                        // Cards that cannot take the song step back; the one
+                        // Cards that cannot take the songs step back; the one
                         // under the pointer that can is outlined. A drag keeps
                         // egui from reporting hovers, so this follows the
                         // pointer instead.
-                        if dragging_song && !droppable {
+                        if dragging_songs && !droppable {
                             ui.painter().rect_filled(
                                 rect,
                                 CornerRadius::same(6),
                                 palette.panel.gamma_multiply(0.5),
                             );
-                        } else if dragging_song
+                        } else if dragging_songs
                             && droppable
                             && pointer.is_some_and(|pos| rect.contains(pos))
                         {

@@ -2,7 +2,7 @@
 
 use crate::api::models::{join_names, pick_image};
 use crate::app::App;
-use crate::model::{Action, Page};
+use crate::model::{Action, DragAlbum, Page};
 use crate::theme::{self, Icon};
 
 use super::widgets;
@@ -33,7 +33,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, page: Page) {
                     pick_image(&album.images, 300),
                     &album.name,
                     &subtitle,
-                    widgets::CardCover::square(control.playing),
+                    widgets::CardCover::album(control.playing),
                 );
                 if card.play {
                     control.press(app, &uri);
@@ -41,6 +41,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, page: Page) {
                 if card.clicked {
                     app.actions.push(Action::Open(Page::Album(id)));
                 }
+                widgets::carry_album(ui, &card.response, || DragAlbum::of(&album));
                 egui::Popup::context_menu(&card.response)
                     .id(ui.make_persistent_id(("library-album-menu", &album.uri)))
                     .frame(widgets::menu_frame(&palette))

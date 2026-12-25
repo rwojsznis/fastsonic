@@ -61,6 +61,7 @@ pub fn radio(app: &mut App, ui: &mut egui::Ui, seed: &str) {
         ui,
         Hero {
             images: hero_images(&images, None),
+            album: None,
             liked: false,
             kind: "Radio",
             title: &name,

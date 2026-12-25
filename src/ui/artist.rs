@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::api::models::{Artist, PlayableItem, pick_image};
 use crate::app::App;
-use crate::model::{Action, DiscographyFilter, Loadable, Page, RowContext};
+use crate::model::{Action, DiscographyFilter, DragAlbum, Loadable, Page, RowContext};
 use crate::theme::{self, Icon};
 use crate::util;
 
@@ -149,7 +149,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, id: &str) {
                                 pick_image(&album.images, 300),
                                 &album.name,
                                 subtitle.trim_start_matches(" • "),
-                                widgets::CardCover::square(control.playing),
+                                widgets::CardCover::album(control.playing),
                             );
                             if card.play {
                                 control.press(app, &album.uri);
@@ -158,6 +158,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, id: &str) {
                                 app.actions
                                     .push(Action::Open(Page::Album(album.id.clone())));
                             }
+                            widgets::carry_album(ui, &card.response, || DragAlbum::of(album));
                             egui::Popup::context_menu(&card.response)
                                 .id(ui.make_persistent_id(("discography-menu", &album.uri)))
                                 .frame(widgets::menu_frame(&palette))
@@ -291,6 +292,7 @@ fn artist_hero(app: &mut App, ui: &mut egui::Ui, artist: &Artist, preview: Optio
         ui,
         Hero {
             images,
+            album: None,
             liked: false,
             kind: "Artist",
             title: &artist.name,

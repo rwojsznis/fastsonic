@@ -8,8 +8,8 @@ use crate::api::models::{Album, Image, PlayableItem, Playlist, pick_image};
 use crate::api::subsonic::convert;
 use crate::app::App;
 use crate::model::{
-    Action, Dialog, DragTrack, Loadable, Page, PagedList, RowContext, RowPick, SortColumn,
-    TableItem, TableRowsCache, TableSort,
+    Action, AlbumTarget, Dialog, DragAlbum, DragTrack, Loadable, Page, PagedList, RowContext,
+    RowPick, SortColumn, TableItem, TableRowsCache, TableSort,
 };
 use crate::theme::{self, Icon, Palette};
 use crate::util;
@@ -18,6 +18,8 @@ use super::widgets::{self, TrackRow};
 
 pub struct Hero<'a> {
     pub images: HeroImages<'a>,
+    /// The page's album, picked up by dragging the cover or the title.
+    pub album: Option<&'a Album>,
     pub liked: bool,
     pub kind: &'a str,
     pub title: &'a str,
@@ -90,14 +92,18 @@ pub fn hero(app: &mut App, ui: &mut egui::Ui, hero: Hero<'_>) {
         // Clicking the cover shows it enlarged. Liked Songs' drawn cover has
         // nothing to enlarge.
         let enlarged = hero.images.enlarged.filter(|_| !hero.liked);
-        let (rect, response) = ui.allocate_exact_size(
-            Vec2::splat(cover_size),
-            if enlarged.is_some() {
-                Sense::click()
-            } else {
-                Sense::hover()
-            },
-        );
+        let mut sense = if enlarged.is_some() {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        if hero.album.is_some() {
+            sense |= Sense::DRAG;
+        }
+        let (rect, response) = ui.allocate_exact_size(Vec2::splat(cover_size), sense);
+        if let Some(album) = hero.album {
+            widgets::carry_album(ui, &response, || DragAlbum::of(album));
+        }
         if let Some(url) = enlarged {
             response.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Enlarge cover")
@@ -155,7 +161,11 @@ pub fn hero(app: &mut App, ui: &mut egui::Ui, hero: Hero<'_>) {
                 }
                 size -= 6.0;
             }
-            theme::text(ui, hero.title, theme::bold(size), palette.text);
+            let title = theme::text(ui, hero.title, theme::bold(size), palette.text);
+            if let Some(album) = hero.album {
+                let title = title.interact(Sense::DRAG);
+                widgets::carry_album(ui, &title, || DragAlbum::of(album));
+            }
             if let Some(description) = &hero.description
                 && !description.is_empty()
             {
@@ -898,17 +908,20 @@ pub fn table(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
             _ => None,
         })
         .flatten();
-    if move_playlist.is_some() && egui::DragAndDrop::has_payload_of_type::<DragTrack>(ui.ctx()) {
+    let dragging_songs = widgets::dragging_songs(ui.ctx());
+    if move_playlist.is_some() && dragging_songs {
         widgets::scroll_during_drag(ui);
     }
     // Calculate the nearest drop slot from fixed row height because virtualized
     // rows are not all available during drawing.
     let list_top = ui.cursor().top();
     let move_slot = move_playlist.as_ref().and_then(|playlist_id| {
-        let held = egui::DragAndDrop::payload::<DragTrack>(ui.ctx())?;
         // Rows of this playlist that came without their positions cannot
         // move, and inserting them would add copies, so refuse the drop.
-        if own_rows(&held, playlist_id).is_some_and(<[u32]>::is_empty) {
+        if !dragging_songs
+            || egui::DragAndDrop::payload::<DragTrack>(ui.ctx())
+                .is_some_and(|held| own_rows(&held, playlist_id).is_some_and(<[u32]>::is_empty))
+        {
             return None;
         }
         let pos = ui
@@ -1021,25 +1034,41 @@ pub fn table(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
             egui::Stroke::new(2.0, palette.accent),
         );
         if ui.input(|input| input.pointer.button_released(egui::PointerButton::Primary))
-            && let Some(track) = egui::DragAndDrop::take_payload::<DragTrack>(ui.ctx())
             && let Some(playlist_id) = move_playlist
         {
             // The slot is an insert-before position, exactly what the
             // actions' handlers send.
             let to = slot as u32;
-            app.actions.push(match own_rows(&track, &playlist_id) {
-                Some(rows) => Action::MoveInPlaylist {
-                    rows: rows.to_vec(),
-                    playlist_id,
-                    to,
-                },
-                // Anything else is a copy, and the source keeps its song.
-                None => Action::InsertInPlaylist {
-                    playlist_id,
-                    position: to,
-                    items: track.items.clone(),
-                },
-            });
+            if let Some(album) = egui::DragAndDrop::payload::<DragAlbum>(ui.ctx()) {
+                let name = app
+                    .playlist_pages
+                    .get(&playlist_id)
+                    .and_then(|page| page.playlist.get())
+                    .map(|playlist| playlist.name.clone());
+                app.actions.push(Action::AddAlbum {
+                    album: DragAlbum::clone(&album),
+                    target: AlbumTarget::Playlist {
+                        id: playlist_id,
+                        name: name.unwrap_or_default(),
+                        position: Some(to),
+                    },
+                });
+            } else if let Some(track) = egui::DragAndDrop::payload::<DragTrack>(ui.ctx()) {
+                app.actions.push(match own_rows(&track, &playlist_id) {
+                    Some(rows) => Action::MoveInPlaylist {
+                        rows: rows.to_vec(),
+                        playlist_id,
+                        to,
+                    },
+                    // Anything else is a copy, and the source keeps its song.
+                    None => Action::InsertInPlaylist {
+                        playlist_id,
+                        position: to,
+                        items: track.items.clone(),
+                    },
+                });
+            }
+            egui::DragAndDrop::clear_payload(ui.ctx());
         }
     }
     if table.loading {
@@ -1517,6 +1546,7 @@ fn playlist_hero<'a>(
         ui,
         Hero {
             images,
+            album: None,
             liked: false,
             kind: if collaborative {
                 "Collaborative Playlist"
@@ -1758,6 +1788,7 @@ fn album_hero(
         ui,
         Hero {
             images,
+            album: Some(album),
             liked: false,
             kind: album.kind_label(),
             title: &album.name,
@@ -1812,6 +1843,7 @@ pub fn liked(app: &mut App, ui: &mut egui::Ui) {
         ui,
         Hero {
             images: HeroImages::default(),
+            album: None,
             liked: true,
             kind: "Playlist",
             title: "Liked Songs",
@@ -3253,6 +3285,7 @@ mod tests {
                             ui,
                             Hero {
                                 images: HeroImages::default(),
+                                album: None,
                                 liked: false,
                                 kind: "Playlist",
                                 title: "Mix",

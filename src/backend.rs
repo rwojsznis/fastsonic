@@ -260,6 +260,12 @@ pub enum ApiRequest {
         id: String,
         offset: u32,
     },
+    /// Every song of a dropped album, to add to `target`.
+    AlbumSongs {
+        id: String,
+        target: crate::model::AlbumTarget,
+        generation: u64,
+    },
     Track {
         id: String,
     },
@@ -388,6 +394,8 @@ pub enum ApiResponse {
     SavedChanged {
         uris: Vec<String>,
         saved: bool,
+        /// How many of `uris`, from the first, changed before one failed.
+        done: usize,
         result: ApiResult<()>,
     },
     Search {
@@ -435,6 +443,11 @@ pub enum ApiResponse {
         id: String,
         offset: u32,
         result: ApiResult<Page<Track>>,
+    },
+    AlbumSongs {
+        target: crate::model::AlbumTarget,
+        generation: u64,
+        result: ApiResult<Vec<Track>>,
     },
     Track {
         id: String,
@@ -1762,11 +1775,25 @@ async fn handle(
                 generation,
             }
         }
-        ApiRequest::SetSaved { uris, saved } => ApiResponse::SavedChanged {
-            result: client.set_saved(&uris, saved).await,
-            uris,
-            saved,
-        },
+        ApiRequest::SetSaved { uris, saved } => {
+            // One at a time, so that Liked Songs dates them in this order
+            // and a failure says how far it got.
+            let mut done = 0;
+            let mut result = Ok(());
+            for uri in &uris {
+                result = client.set_saved(std::slice::from_ref(uri), saved).await;
+                if result.is_err() {
+                    break;
+                }
+                done += 1;
+            }
+            ApiResponse::SavedChanged {
+                uris,
+                saved,
+                done,
+                result,
+            }
+        }
 
         ApiRequest::Search { query, serial } => ApiResponse::Search {
             result: client.search(&query, 0).await,
@@ -1822,6 +1849,15 @@ async fn handle(
             result: client.album_tracks(&id, offset, PLAYLIST_PAGE_SIZE).await,
             id,
             offset,
+        },
+        ApiRequest::AlbumSongs {
+            id,
+            target,
+            generation,
+        } => ApiResponse::AlbumSongs {
+            target,
+            generation,
+            result: client.album_tracks(&id, 0, 0).await.map(|page| page.items),
         },
         ApiRequest::Track { id } => ApiResponse::Track {
             result: client.track(&id).await,
@@ -2223,6 +2259,71 @@ mod tests {
                 "updateplaylist"
             ]
         );
+    }
+
+    /// Songs are starred one at a time and in order, which is what dates
+    /// them, and the answer says how many were before one failed. The songs
+    /// of a dropped album come whole and in its order from one call.
+    #[tokio::test]
+    async fn a_dropped_album_is_read_whole_and_starred_in_order() {
+        use crate::api::subsonic::headers::tests::{Listener, reply};
+
+        let server = Listener::new("127.0.0.1", |head| {
+            let answer = if head.contains("/rest/getalbum") {
+                let song = ["a", "b", "c"].map(|id| serde_json::json!({ "id": id, "title": id }));
+                serde_json::json!({
+                    "status": "ok",
+                    "album": { "id": "al", "name": "Meridian", "song": song },
+                })
+            } else if head.contains("id=c") {
+                serde_json::json!({
+                    "status": "failed",
+                    "error": { "code": 70, "message": "gone" },
+                })
+            } else {
+                serde_json::json!({ "status": "ok" })
+            };
+            let answer = serde_json::json!({ "subsonic-response": answer });
+            let json = "Content-Type: application/json\r\n";
+            reply("200 OK", json, &answer.to_string())
+        });
+        let (worker, _events) = worker("dropped-album", &server.base);
+        let ask = |request| handle(&worker.client, &worker.native, request);
+        let answer = ask(ApiRequest::AlbumSongs {
+            id: "al".into(),
+            target: crate::model::AlbumTarget::LikedSongs,
+            generation: 0,
+        })
+        .await;
+        let Some(ApiResponse::AlbumSongs {
+            result: Ok(songs), ..
+        }) = answer
+        else {
+            panic!("{answer:?}");
+        };
+        let mut uris: Vec<String> = songs.into_iter().map(|song| song.uri).collect();
+        assert_eq!(uris, ["a", "b", "c"].map(convert::track_uri));
+
+        uris.push(convert::track_uri("d"));
+        let answer = ask(ApiRequest::SetSaved { uris, saved: true }).await;
+        assert!(
+            matches!(
+                answer,
+                Some(ApiResponse::SavedChanged {
+                    done: 2,
+                    result: Err(_),
+                    ..
+                })
+            ),
+            "{answer:?}"
+        );
+        let starred: Vec<String> = server
+            .heads()
+            .iter()
+            .filter(|head| head.contains("/rest/star.view"))
+            .filter_map(|head| Some(head.split_once("&id=")?.1.chars().take(1).collect()))
+            .collect();
+        assert_eq!(starred, ["a", "b", "c"]);
     }
 
     #[test]

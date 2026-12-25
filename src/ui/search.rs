@@ -6,7 +6,7 @@ use egui::{Align, CornerRadius, Layout, Rect, Sense, Vec2, pos2, vec2};
 
 use crate::api::models::{Artist, ArtistRef, PlayableItem, SearchResults, pick_image};
 use crate::app::App;
-use crate::model::{Action, Loadable, Page, RowContext, SearchFilter};
+use crate::model::{Action, DragAlbum, Loadable, Page, RowContext, SearchFilter};
 use crate::theme::{self, Icon};
 
 use super::widgets::{self, TrackRow};
@@ -506,7 +506,7 @@ fn album_card(app: &mut App, ui: &mut egui::Ui, album: &crate::api::models::Albu
         pick_image(&album.images, 300),
         &album.name,
         subtitle.trim_start_matches(" • "),
-        widgets::CardCover::square(control.playing),
+        widgets::CardCover::album(control.playing),
     );
     if card.play {
         control.press(app, &album.uri);
@@ -515,6 +515,7 @@ fn album_card(app: &mut App, ui: &mut egui::Ui, album: &crate::api::models::Albu
         app.actions
             .push(Action::Open(Page::Album(album.id.clone())));
     }
+    widgets::carry_album(ui, &card.response, || DragAlbum::of(album));
     egui::Popup::context_menu(&card.response)
         .id(ui.make_persistent_id(("search-album-menu", &album.uri)))
         .frame(widgets::menu_frame(&app.palette))

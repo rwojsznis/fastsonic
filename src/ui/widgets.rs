@@ -6,7 +6,7 @@ use egui::{
 
 use crate::api::models::*;
 use crate::app::App;
-use crate::model::{Action, Dialog, DragEntry, DragTrack, Page, RowContext, RowPick};
+use crate::model::{Action, Dialog, DragAlbum, DragEntry, DragTrack, Page, RowContext, RowPick};
 use crate::theme::{self, Icon, Palette};
 use crate::util;
 
@@ -1862,9 +1862,13 @@ fn track_row_contents(
                 theme::regular(13.0),
                 subtitle_color,
             );
-            if response.clicked() && !album.id.is_empty() {
-                app.actions
-                    .push(Action::Open(Page::Album(album.id.clone())));
+            if !album.id.is_empty() {
+                let response = response.interact(Sense::DRAG);
+                if response.clicked() {
+                    app.actions
+                        .push(Action::Open(Page::Album(album.id.clone())));
+                }
+                carry_album(ui, &response, || DragAlbum::of(album));
             }
         }
         x += cols.album;
@@ -2151,6 +2155,21 @@ fn dragged_items(
     }
 }
 
+/// Whether songs are being dragged, whole albums of them included.
+pub(crate) fn dragging_songs(ctx: &egui::Context) -> bool {
+    egui::DragAndDrop::has_payload_of_type::<DragTrack>(ctx)
+        || egui::DragAndDrop::has_payload_of_type::<DragAlbum>(ctx)
+}
+
+/// Picks an album up when `response`, a cover or name of it that senses
+/// drags, is dragged: a drop where songs can go adds the album's.
+pub(crate) fn carry_album(ui: &Ui, response: &egui::Response, album: impl FnOnce() -> DragAlbum) {
+    crate::autoscroll::row(ui, response);
+    if response.drag_started_by(egui::PointerButton::Primary) {
+        egui::DragAndDrop::set_payload(ui.ctx(), album());
+    }
+}
+
 fn drag_label(track: &DragTrack) -> String {
     match track.items.as_slice() {
         [] => track.title.clone(),
@@ -2161,9 +2180,13 @@ fn drag_label(track: &DragTrack) -> String {
 
 /// The chip that rides the pointer while a song is being dragged.
 pub fn drag_ghost(ctx: &egui::Context, palette: &Palette) {
-    // A song and a sidebar row ride the pointer the same way.
+    // A song, an album and a sidebar row ride the pointer the same way.
     let chip = egui::DragAndDrop::payload::<DragTrack>(ctx)
         .map(|track| (drag_label(&track), track.image.clone()))
+        .or_else(|| {
+            egui::DragAndDrop::payload::<DragAlbum>(ctx)
+                .map(|album| (album.title.clone(), album.image.clone()))
+        })
         .or_else(|| {
             egui::DragAndDrop::payload::<DragEntry>(ctx)
                 .map(|entry| (entry.title.clone(), entry.image.clone()))
@@ -2506,6 +2529,9 @@ pub struct CardCover {
     pub playable: bool,
     /// The card's context is the one playing, so the control pauses.
     pub playing: bool,
+    /// Dragging picks the card up (see `carry_album`). A card that carries
+    /// nothing leaves the drag to the shelf it is on, which scrolls.
+    pub draggable: bool,
 }
 
 impl CardCover {
@@ -2515,6 +2541,14 @@ impl CardCover {
             playable: true,
             playing,
             ..Self::default()
+        }
+    }
+
+    /// An album's square cover, which can be dragged as well.
+    pub fn album(playing: bool) -> Self {
+        Self {
+            draggable: true,
+            ..Self::square(playing)
         }
     }
 
@@ -2558,6 +2592,7 @@ pub fn card(
         circular,
         playable,
         playing,
+        draggable,
     } = cover;
     let palette = app.palette;
     const PAD: f32 = 12.0;
@@ -2580,7 +2615,12 @@ pub fn card(
     });
     let height =
         PAD + image_size + TITLE_GAP + title_row + SUBTITLE_GAP + 2.0 * subtitle_row + BOTTOM_PAD;
-    let (rect, response) = ui.allocate_exact_size(vec2(CARD_WIDTH, height), Sense::click());
+    let sense = if draggable {
+        Sense::click_and_drag()
+    } else {
+        Sense::click()
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(CARD_WIDTH, height), sense);
     response.widget_info(|| {
         egui::WidgetInfo::labeled(
             egui::WidgetType::Button,

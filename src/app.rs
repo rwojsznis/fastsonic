@@ -360,7 +360,9 @@ pub struct App {
     pub history_index: usize,
 
     pub saved: HashMap<String, bool>,
-    saved_pending: HashSet<String>,
+    /// Stars the user just changed, until the server answers, with what
+    /// each was before, where that was known.
+    saved_pending: HashMap<String, Option<bool>>,
     pub accents: HashMap<String, Color32>,
     /// Each cover's colours, as read from the art, by the same URL.
     art_palettes: HashMap<String, Vec<[u8; 3]>>,
@@ -757,7 +759,7 @@ impl App {
             history: vec![first_page],
             history_index: 0,
             saved: HashMap::new(),
-            saved_pending: HashSet::new(),
+            saved_pending: HashMap::new(),
             accents: HashMap::new(),
             art_palettes: HashMap::new(),
             accent_pending: HashSet::new(),
@@ -4367,7 +4369,7 @@ impl App {
     /// keeps what is on screen.
     fn note_saved(&mut self, flags: Vec<(String, bool)>) {
         for (uri, flag) in flags {
-            if self.saved_pending.contains(&uri) {
+            if self.saved_pending.contains_key(&uri) {
                 continue;
             }
             self.saved.insert(uri, flag);
@@ -4501,6 +4503,7 @@ impl App {
             ApiResponse::SavedTracks { generation, .. }
             | ApiResponse::SavedAlbums { generation, .. }
             | ApiResponse::FollowedArtists { generation, .. }
+            | ApiResponse::AlbumSongs { generation, .. }
                 if generation != self.library.generation => {}
             ApiResponse::MyPlaylists { offset, result, .. } => match result {
                 Ok(page) => {
@@ -4816,44 +4819,61 @@ impl App {
             ApiResponse::SavedChanged {
                 uris,
                 saved,
+                done,
                 result,
             } => {
+                // What each was before the click, or since the answer to an
+                // earlier one.
+                let mut before: HashMap<&String, Option<bool>> = HashMap::new();
                 for uri in &uris {
-                    self.saved_pending.remove(uri);
+                    before.entry(uri).or_insert_with(|| {
+                        let pending = self.saved_pending.remove(uri);
+                        pending.unwrap_or_else(|| self.saved.get(uri).copied())
+                    });
+                }
+                // They change one at a time, so the ones before a failure
+                // stay changed. A song named twice is one star, and is only
+                // looked at once.
+                let (changed, left) = uris.split_at(done.min(uris.len()));
+                let mut liked = 0;
+                for uri in changed {
+                    let Some(before) = before.remove(uri) else {
+                        continue;
+                    };
+                    self.saved.insert(uri.clone(), saved);
+                    match util::uri_kind(uri) {
+                        Some("track") => {
+                            if before != Some(saved) {
+                                liked += if saved { 1 } else { -1 };
+                            }
+                            if !saved {
+                                self.library.liked.retain(|item| item.track.uri != *uri);
+                            }
+                        }
+                        Some("album") => self.library.albums.reset(),
+                        Some("artist") => self.library.artists.reset(),
+                        _ => {}
+                    }
+                }
+                for uri in left {
+                    if let Some(before) = before.remove(uri) {
+                        self.saved.insert(uri.clone(), before.unwrap_or(!saved));
+                    }
+                }
+                let list = &mut self.library.liked;
+                let total = list.total.map(|total| total.saturating_add_signed(liked));
+                // The newly liked songs go on top, so the list is read again.
+                let song = |uri: &String| util::uri_kind(uri) == Some("track");
+                let reload = saved && list.loaded_once && changed.iter().any(song);
+                if reload {
+                    list.reset();
+                }
+                list.total = total;
+                if reload && matches!(self.page(), Page::LikedSongs) {
+                    self.load_more(Page::LikedSongs);
                 }
                 match result {
                     Ok(()) => {
-                        for uri in &uris {
-                            self.saved.insert(uri.clone(), saved);
-                            match util::uri_kind(uri) {
-                                Some("track") => {
-                                    if self.library.liked.loaded_once {
-                                        if saved {
-                                            let total = self
-                                                .library
-                                                .liked
-                                                .total
-                                                .map(|total| total.saturating_add(1));
-                                            self.library.liked.reset();
-                                            self.library.liked.total = total;
-                                            if matches!(self.page(), Page::LikedSongs) {
-                                                self.load_more(Page::LikedSongs);
-                                            }
-                                        } else {
-                                            self.library
-                                                .liked
-                                                .retain(|item| item.track.uri != *uri);
-                                            if let Some(total) = self.library.liked.total.as_mut() {
-                                                *total = total.saturating_sub(1);
-                                            }
-                                        }
-                                    }
-                                }
-                                Some("album") => self.library.albums.reset(),
-                                Some("artist") => self.library.artists.reset(),
-                                _ => {}
-                            }
-                        }
                         let message =
                             match (uris.first().and_then(|uri| util::uri_kind(uri)), saved) {
                                 (Some("track"), true) => "Added to Liked Songs",
@@ -4866,9 +4886,6 @@ impl App {
                         self.toast(message);
                     }
                     Err(error) => {
-                        for uri in &uris {
-                            self.saved.insert(uri.clone(), !saved);
-                        }
                         self.toast_error(format!("Couldn't update your library: {error}"));
                     }
                 }
@@ -5005,6 +5022,15 @@ impl App {
                 }
                 self.note_saved(flags);
             }
+            ApiResponse::AlbumSongs { target, result, .. } => match result {
+                Ok(songs) => {
+                    self.note_saved(starred_flags(&songs));
+                    self.add_album_songs(target, songs);
+                }
+                Err(error) => {
+                    self.toast_error(format!("Couldn't load the album's songs: {error}"));
+                }
+            },
             ApiResponse::AlbumTracks { id, offset, result } => {
                 let mut flags = Vec::new();
                 if let Some(page) = self.album_pages.get_mut(&id) {
@@ -5624,14 +5650,90 @@ impl App {
         self.backend.player(PlayerCommand::AddToQueue(uri));
     }
 
-    fn set_saved(&mut self, uri: String, saved: bool) {
-        self.saved.insert(uri.clone(), saved);
-        // Held until the server answers, so that a page loading underneath
-        // cannot draw the flag the click just changed (see `note_saved`).
-        self.saved_pending.insert(uri.clone());
-        self.backend.api(ApiRequest::SetSaved {
-            uris: vec![uri],
-            saved,
+    /// Stars or unstars songs, albums or artists, in this order.
+    fn set_saved(&mut self, uris: Vec<String>, saved: bool) {
+        if uris.is_empty() {
+            return;
+        }
+        for uri in &uris {
+            let before = self.saved.insert(uri.clone(), saved);
+            // Held until the server answers, so that a page loading underneath
+            // cannot draw the flag the click just changed (see `note_saved`).
+            self.saved_pending.entry(uri.clone()).or_insert(before);
+        }
+        self.backend.api(ApiRequest::SetSaved { uris, saved });
+    }
+
+    /// Adds a dropped album's songs where it was dropped. They are read
+    /// whole first, unless its page already holds them all, so that a part
+    /// of an album is never added as if it were the album.
+    fn add_album(&mut self, album: &DragAlbum, target: AlbumTarget) {
+        if let Some(page) = self.album_pages.get(&album.id)
+            && page.tracks.is_complete()
+        {
+            let songs = page.tracks.items.clone();
+            self.add_album_songs(target, songs);
+            return;
+        }
+        self.backend.api(ApiRequest::AlbumSongs {
+            id: album.id.clone(),
+            target,
+            generation: self.library.generation,
+        });
+        self.toast(format!("Adding {}…", album.title));
+    }
+
+    /// The songs of a dropped album go where they would have gone picked
+    /// together, in the album's order, and dropped there.
+    fn add_album_songs(&mut self, target: AlbumTarget, songs: Vec<Track>) {
+        if songs.is_empty() {
+            self.toast_error("The album has no songs to add");
+            return;
+        }
+        match target {
+            AlbumTarget::Playlist { id, name, position } => {
+                let items = songs.into_iter().map(PlayableItem::Track).collect();
+                self.add_to_playlist(id, name, position, items);
+            }
+            AlbumTarget::LikedSongs => {
+                let uris = songs.into_iter().map(|song| song.uri).collect();
+                self.set_saved(uris, true);
+            }
+        }
+    }
+
+    /// Adds songs to a playlist: before the row at `position`, where its page
+    /// shows them at once, or else at its end.
+    fn add_to_playlist(
+        &mut self,
+        playlist_id: String,
+        playlist_name: String,
+        position: Option<u32>,
+        items: Vec<PlayableItem>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        let uris = items.iter().map(|item| item.uri().to_string()).collect();
+        if let Some(position) = position
+            && let Some(page) = self.playlist_pages.get_mut(&playlist_id)
+        {
+            page.items.insert(
+                position as usize,
+                items
+                    .into_iter()
+                    .map(|item| crate::api::models::PlaylistItem {
+                        item: Some(item),
+                        ..Default::default()
+                    }),
+            );
+        }
+        self.playlist_busy = true;
+        self.send_playlist_write(ApiRequest::AddToPlaylist {
+            playlist_id,
+            playlist_name,
+            uris,
+            position,
         });
     }
 
@@ -5975,18 +6077,10 @@ impl App {
                     });
                 }
             }
-            Action::SetSavedMany { uris, saved } => {
-                for uri in &uris {
-                    self.saved.insert(uri.clone(), saved);
-                    self.saved_pending.insert(uri.clone());
-                }
-                if !uris.is_empty() {
-                    self.backend.api(ApiRequest::SetSaved { uris, saved });
-                }
-            }
+            Action::SetSavedMany { uris, saved } => self.set_saved(uris, saved),
             Action::ToggleSaved(uri) => {
                 let saved = self.saved.get(&uri).copied().unwrap_or(false);
-                self.set_saved(uri, !saved);
+                self.set_saved(vec![uri], !saved);
             }
             Action::AddToPlaylist {
                 playlist_id,
@@ -6099,29 +6193,9 @@ impl App {
                 else {
                     return;
                 };
-                if items.is_empty() {
-                    return;
-                }
-                let uris = items.iter().map(|item| item.uri().to_string()).collect();
-                if let Some(page) = self.playlist_pages.get_mut(&playlist_id) {
-                    page.items.insert(
-                        position as usize,
-                        items
-                            .into_iter()
-                            .map(|item| crate::api::models::PlaylistItem {
-                                item: Some(item),
-                                ..Default::default()
-                            }),
-                    );
-                }
-                self.playlist_busy = true;
-                self.send_playlist_write(ApiRequest::AddToPlaylist {
-                    playlist_id,
-                    playlist_name: name,
-                    uris,
-                    position: Some(position),
-                });
+                self.add_to_playlist(playlist_id, name, Some(position), items);
             }
+            Action::AddAlbum { album, target } => self.add_album(&album, target),
             Action::ShowDialog(Dialog::EditPlaylist(editor)) => self.open_playlist_editor(editor),
             Action::ShowDialog(dialog) => self.dialog = Some(dialog),
             Action::CloseDialog => {
@@ -9145,9 +9219,11 @@ mod tests {
     }
 
     /// A press on a link or a button inside a row starts autoscroll like
-    /// one on the row itself: none of them uses the middle button.
+    /// one on the row itself: none of them uses the middle button. So does a
+    /// press on an album's card, cover or title, which the primary button
+    /// can drag.
     #[test]
-    fn middle_clicking_a_link_or_button_in_a_playlist_row_autoscrolls() {
+    fn middle_clicking_a_link_a_button_or_an_album_autoscrolls() {
         use egui::accesskit::Role;
         let on = crate::autoscroll::enabled(true);
         fn draw(
@@ -9171,10 +9247,21 @@ mod tests {
             output.textures_delta.clear();
             output.platform_output.accesskit_update.unwrap()
         }
-        for (role, label) in [
-            (Role::Link, None),
-            (Role::Button, Some("Save to Liked Songs")),
-            (Role::Button, Some("More")),
+        let playlist = Page::Playlist("pl1".into());
+        let album = Page::Album("alb0".into());
+        for (page, below, role, label) in [
+            (&playlist, 300.0, Role::Link, "Bonobo"),
+            (&playlist, 300.0, Role::Link, "Fragments"),
+            (&playlist, 300.0, Role::Button, "Save to Liked Songs"),
+            (&playlist, 300.0, Role::Button, "More"),
+            (&album, 0.0, Role::Button, "Enlarge cover"),
+            (&album, 0.0, Role::Label, "Fragments"),
+            (
+                &Page::Home,
+                0.0,
+                Role::Button,
+                "Ritual, Floating Points • 2024",
+            ),
         ] {
             let ctx = egui::Context::default();
             ctx.enable_accesskit();
@@ -9182,7 +9269,7 @@ mod tests {
             app.attach(&ctx);
             crate::demo::populate(&mut app);
             app.settings.middle_click_autoscroll = true;
-            app.open(Page::Playlist("pl1".into()));
+            app.open(page.clone());
             draw(&ctx, &mut app, 0, vec![]);
             let tree = draw(&ctx, &mut app, 1, vec![]);
             let control = tree
@@ -9191,13 +9278,13 @@ mod tests {
                 .filter_map(|(_, node)| Some((node, node.bounds()?)))
                 .find(|(node, rect)| {
                     node.role() == role
-                        && label.is_none_or(|label| node.label() == Some(label))
-                        && rect.x0 > 300.0
-                        && rect.y0 > 300.0
+                        && node.label().or(node.value()) == Some(label)
+                        && rect.x0 > 250.0
+                        && rect.y0 > below
                         && rect.y1 < 650.0
                 })
                 .map(|(_, rect)| egui::pos2(rect.x0 as f32 + 4.0, (rect.y0 + rect.y1) as f32 / 2.0))
-                .unwrap_or_else(|| panic!("a visible {role:?} {label:?} in a row"));
+                .unwrap_or_else(|| panic!("a visible {role:?} {label:?} on {page:?}"));
             draw(&ctx, &mut app, 2, vec![egui::Event::PointerMoved(control)]);
             draw(
                 &ctx,
@@ -9210,7 +9297,11 @@ mod tests {
                     modifiers: egui::Modifiers::NONE,
                 }],
             );
-            assert_eq!(app.autoscroll.active(), on, "{role:?} {label:?}");
+            assert_eq!(
+                app.autoscroll.active(),
+                on,
+                "{role:?} {label:?} on {page:?}"
+            );
             app.backend.shutdown();
         }
     }
@@ -9403,6 +9494,8 @@ mod tests {
         app: App,
         ctx: egui::Context,
         frame: u32,
+        /// Whether its cards are albums, which can be picked up.
+        albums: bool,
         /// Blank page above the shelf.
         above: f32,
         /// All of the cards, on screen or off.
@@ -9426,6 +9519,7 @@ mod tests {
                 app: headless_app(),
                 ctx,
                 frame: 0,
+                albums: false,
                 above,
                 cards: egui::Rect::NOTHING,
                 width: egui::Rangef::NOTHING,
@@ -9463,8 +9557,18 @@ mod tests {
                                 None,
                                 &format!("Card {index}"),
                                 "Subtitle",
-                                crate::ui::widgets::CardCover::default(),
+                                crate::ui::widgets::CardCover {
+                                    draggable: self.albums,
+                                    ..Default::default()
+                                },
                             );
+                            if self.albums {
+                                crate::ui::widgets::carry_album(ui, &card.response, || DragAlbum {
+                                    id: index.to_string(),
+                                    title: String::new(),
+                                    image: None,
+                                });
+                            }
                             self.cards |= card.response.rect;
                             self.clicks += usize::from(card.clicked);
                         }
@@ -9506,7 +9610,13 @@ mod tests {
         }
 
         /// Presses `button` at `from` and lets go at `to`, a step at a time.
-        fn drag(&mut self, button: egui::PointerButton, from: egui::Pos2, to: egui::Pos2) {
+        /// Says which album came along.
+        fn drag(
+            &mut self,
+            button: egui::PointerButton,
+            from: egui::Pos2,
+            to: egui::Pos2,
+        ) -> Option<String> {
             let press = |pos, pressed| egui::Event::PointerButton {
                 pos,
                 button,
@@ -9519,7 +9629,9 @@ mod tests {
                 let at = from.lerp(to, step as f32 / 10.0);
                 self.draw(vec![egui::Event::PointerMoved(at)]);
             }
+            let held = egui::DragAndDrop::payload::<DragAlbum>(&self.ctx);
             self.draw(vec![press(to, false)]);
+            held.map(|album| album.id.clone())
         }
 
         /// The middle of the first card.
@@ -9662,17 +9774,42 @@ mod tests {
         assert_eq!(page.clicks, 1, "a click still opens the card");
     }
 
+    /// The same drag picks an album's card up instead, to be dropped on a
+    /// playlist, and its shelf stays where it was.
+    #[test]
+    fn a_shelf_stays_when_an_album_card_is_picked_up() {
+        let mut page = ShelfPage::new(0.0);
+        page.albums = true;
+        page.draw(vec![]);
+        let start = page.cards.left();
+        let from = page.first_card();
+        let to = from + egui::vec2(200.0, 0.0);
+        let primary = egui::PointerButton::Primary;
+        assert_eq!(page.drag(primary, from, to).as_deref(), Some("0"));
+        page.settle(vec![]);
+        assert_eq!(page.cards.left(), start);
+        assert_eq!(page.clicks, 0, "a drag opens nothing");
+        assert_eq!(page.drag(primary, from, from), None);
+        assert_eq!(page.clicks, 1, "a click still opens the album");
+    }
+
     /// The middle button scrolls lists by itself on Windows and Linux, and
-    /// the secondary one opens a card's menu; neither drags a shelf.
+    /// the secondary one opens a card's menu; neither drags a shelf or picks
+    /// an album up from it.
     #[test]
     fn only_the_primary_button_drags_a_shelf() {
         for button in [egui::PointerButton::Middle, egui::PointerButton::Secondary] {
-            let mut page = ShelfPage::new(0.0);
-            let start = page.cards.left();
-            let from = egui::pos2(page.width.center(), page.first_card().y);
-            page.drag(button, from, from - egui::vec2(200.0, 0.0));
-            page.settle(vec![]);
-            assert_eq!(page.cards.left(), start, "{button:?}");
+            for albums in [false, true] {
+                let mut page = ShelfPage::new(0.0);
+                page.albums = albums;
+                page.draw(vec![]);
+                let start = page.cards.left();
+                let from = egui::pos2(page.width.center(), page.first_card().y);
+                let held = page.drag(button, from, from - egui::vec2(200.0, 0.0));
+                assert_eq!(held, None, "{button:?}");
+                page.settle(vec![]);
+                assert_eq!(page.cards.left(), start, "{button:?}");
+            }
         }
     }
 
@@ -11292,6 +11429,228 @@ mod tests {
                 assert!(app.backend.asked_api().is_empty());
             }
         }
+    }
+
+    /// The songs of the album "al", as `getAlbum` lists them.
+    fn album_songs(ids: &[&str]) -> Vec<Track> {
+        let album = Album {
+            id: "al".into(),
+            name: "Meridian".into(),
+            ..Default::default()
+        };
+        ids.iter()
+            .map(|id| Track {
+                id: Some(id.to_string()),
+                uri: convert::track_uri(id),
+                name: id.to_string(),
+                album: Some(album.clone()),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    fn dropped_album(target: AlbumTarget) -> Action {
+        Action::AddAlbum {
+            album: DragAlbum {
+                id: "al".into(),
+                title: "Meridian".into(),
+                image: None,
+            },
+            target,
+        }
+    }
+
+    /// The server's answer to the last of `asked`, a dropped album's songs.
+    fn answer_album(
+        app: &mut App,
+        mut asked: Vec<ApiRequest>,
+        result: crate::backend::ApiResult<Vec<Track>>,
+    ) {
+        let Some(ApiRequest::AlbumSongs {
+            target, generation, ..
+        }) = asked.pop()
+        else {
+            panic!("the album was not read");
+        };
+        app.handle_api(ApiResponse::AlbumSongs {
+            target,
+            generation,
+            result,
+        });
+    }
+
+    /// An album dropped on a playlist is read whole before any of it is
+    /// added, so its songs go in together, in its order, at the slot; its
+    /// page saves the reading when that already has them all. Dropped on the
+    /// playlist's name instead, it goes to the end.
+    #[test]
+    fn a_dropped_album_goes_into_a_playlist_whole_and_in_order() {
+        use crate::api::models::PlaylistItem;
+        let ctx = egui::Context::default();
+        let mut app = headless_app();
+        let mut page = PlaylistPage::default();
+        page.items.absorb(
+            0,
+            crate::api::models::Page {
+                items: album_songs(&["x", "y"])
+                    .into_iter()
+                    .map(|song| PlaylistItem {
+                        item: Some(PlayableItem::Track(song)),
+                        ..Default::default()
+                    })
+                    .collect(),
+                total: 2,
+                ..Default::default()
+            },
+        );
+        app.playlist_pages.insert("p".into(), page);
+        // The album's page is open with part of its songs.
+        let mut album = AlbumPage::default();
+        album.tracks.absorb(
+            0,
+            crate::api::models::Page {
+                items: album_songs(&["one"]),
+                total: 3,
+                limit: 1,
+                next: Some("1".into()),
+                ..Default::default()
+            },
+        );
+        app.album_pages.insert("al".into(), album);
+        let shown = |app: &App| -> Vec<String> {
+            let items = &app.playlist_pages["p"].items.items;
+            let names = items.iter().filter_map(PlaylistItem::playable);
+            names.map(|item| item.name().to_string()).collect()
+        };
+        let playlist = |position| AlbumTarget::Playlist {
+            id: "p".into(),
+            name: "Mine".into(),
+            position,
+        };
+        app.backend.asked_api();
+
+        app.apply(dropped_album(playlist(Some(1))), &ctx);
+        let asked = app.backend.asked_api();
+        assert!(
+            matches!(asked.as_slice(), [ApiRequest::AlbumSongs { id, .. }] if id == "al"),
+            "{asked:?}"
+        );
+        assert_eq!(shown(&app), ["x", "y"], "nothing before the whole album");
+        answer_album(&mut app, asked, Ok(album_songs(&["one", "two", "three"])));
+        assert_eq!(shown(&app), ["x", "one", "two", "three", "y"]);
+        let uris = ["one", "two", "three"].map(convert::track_uri);
+        let added = |app: &App, at: Option<u32>| {
+            let asked = app.backend.asked_api();
+            assert!(
+                matches!(
+                    asked.as_slice(),
+                    [ApiRequest::AddToPlaylist { playlist_id, uris: sent, position, .. }]
+                        if playlist_id == "p" && *sent == uris && *position == at
+                ),
+                "{asked:?}"
+            );
+        };
+        added(&app, Some(1));
+
+        let tracks = &mut app.album_pages.get_mut("al").unwrap().tracks;
+        tracks.set_cached(album_songs(&["one", "two", "three"]));
+        app.apply(dropped_album(playlist(None)), &ctx);
+        added(&app, None);
+    }
+
+    /// Nothing is added of an album that could not be read, or that has no
+    /// songs, nor of one dropped before signing out.
+    #[test]
+    fn a_dropped_album_that_cannot_be_read_adds_nothing() {
+        let ctx = egui::Context::default();
+        let mut app = headless_app();
+        let mut drop_and_answer = |result, sign_out: bool| {
+            app.toasts.clear();
+            app.apply(dropped_album(AlbumTarget::LikedSongs), &ctx);
+            if sign_out {
+                app.reset_data();
+            }
+            let asked = app.backend.asked_api();
+            answer_album(&mut app, asked, result);
+            assert!(app.backend.asked_api().is_empty());
+            assert!(app.saved.is_empty());
+            app.toasts
+                .iter()
+                .any(|toast| toast.kind == ToastKind::Error)
+        };
+        let failed = crate::api::subsonic::ApiError::Network("gone".into());
+        assert!(drop_and_answer(Err(failed), false));
+        assert!(drop_and_answer(Ok(vec![]), false));
+        assert!(!drop_and_answer(Ok(album_songs(&["one"])), true));
+    }
+
+    /// An album dropped on Liked Songs is starred in its order, with its
+    /// hearts at once. The total counts the songs that were not there yet.
+    #[test]
+    fn a_dropped_album_is_liked_in_order_and_counted_once() {
+        let ctx = egui::Context::default();
+        let mut app = headless_app();
+        let mut album = AlbumPage::default();
+        album
+            .tracks
+            .set_cached(album_songs(&["one", "two", "three"]));
+        app.album_pages.insert("al".into(), album);
+        let uris = ["one", "two", "three"].map(convert::track_uri);
+        app.saved.insert(uris[1].clone(), true);
+        app.library.liked.total = Some(10);
+        app.library.liked.loaded_once = true;
+        app.backend.asked_api();
+
+        app.apply(dropped_album(AlbumTarget::LikedSongs), &ctx);
+        assert!(uris.iter().all(|uri| app.is_saved(uri) == Some(true)));
+        let asked = app.backend.asked_api();
+        assert!(
+            matches!(
+                asked.as_slice(),
+                [ApiRequest::SetSaved { uris: sent, saved: true }] if *sent == uris
+            ),
+            "{asked:?}"
+        );
+        // Dropped a second time before the first has its answer.
+        app.apply(dropped_album(AlbumTarget::LikedSongs), &ctx);
+        for _ in 0..2 {
+            app.handle_api(ApiResponse::SavedChanged {
+                uris: uris.to_vec(),
+                saved: true,
+                done: 3,
+                result: Ok(()),
+            });
+            assert_eq!(app.library.liked.total, Some(12));
+        }
+        assert!(!app.library.liked.loaded_once, "the list is read again");
+    }
+
+    /// Songs are starred one at a time, so when one fails the songs before
+    /// it are starred, and only the others go back to what they were.
+    #[test]
+    fn a_save_that_fails_part_way_keeps_the_songs_before_it() {
+        let mut app = headless_app();
+        let [one, two, three] = ["one", "two", "three"].map(convert::track_uri);
+        app.saved.insert(three.clone(), true);
+        app.library.liked.total = Some(10);
+        let uris = vec![one.clone(), two.clone(), one.clone(), three.clone()];
+        app.set_saved(uris.clone(), true);
+        app.handle_api(ApiResponse::SavedChanged {
+            uris,
+            saved: true,
+            done: 1,
+            result: Err(crate::api::subsonic::ApiError::Network("gone".into())),
+        });
+        assert_eq!(app.is_saved(&one), Some(true), "starred before the failure");
+        assert_eq!(app.is_saved(&two), Some(false));
+        assert_eq!(app.is_saved(&three), Some(true), "liked all along");
+        assert_eq!(app.library.liked.total, Some(11));
+        assert!(
+            app.toasts
+                .last()
+                .is_some_and(|toast| toast.kind == ToastKind::Error)
+        );
+        assert!(app.saved_pending.is_empty());
     }
 
     #[test]
@@ -16318,6 +16677,7 @@ mod tests {
         app.handle_api(ApiResponse::SavedChanged {
             uris: vec!["spotify:track:goes".into()],
             saved: false,
+            done: 1,
             result: Ok(()),
         });
 

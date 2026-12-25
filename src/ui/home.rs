@@ -7,7 +7,7 @@ use egui::{CornerRadius, Rect, Sense, Vec2, pos2, vec2};
 use crate::api::models::{Album, PlayableItem, Playlist, pick_image};
 use crate::api::subsonic::convert;
 use crate::app::App;
-use crate::model::{Action, Loadable, Page, RowContext};
+use crate::model::{Action, DragAlbum, Loadable, Page, RowContext};
 use crate::theme::{self, Icon};
 
 use super::widgets::{self, TrackRow};
@@ -113,7 +113,7 @@ fn album_shelf(app: &mut App, ui: &mut egui::Ui, id: &str, title: &str, shelf: S
                 pick_image(&album.images, 300),
                 &album.name,
                 &subtitle,
-                widgets::CardCover::square(control.playing),
+                widgets::CardCover::album(control.playing),
             );
             if card.play {
                 control.press(app, &album.uri);
@@ -122,6 +122,7 @@ fn album_shelf(app: &mut App, ui: &mut egui::Ui, id: &str, title: &str, shelf: S
                 app.actions
                     .push(Action::Open(Page::Album(album.id.clone())));
             }
+            widgets::carry_album(ui, &card.response, || DragAlbum::of(album));
             egui::Popup::context_menu(&card.response)
                 .id(ui.make_persistent_id(("home-album-menu", &album.uri)))
                 .frame(widgets::menu_frame(&palette))
@@ -226,8 +227,12 @@ fn quick_access(app: &mut App, ui: &mut egui::Ui) {
                 else {
                     break;
                 };
-                let (rect, response) =
-                    ui.allocate_exact_size(vec2(tile_width, 60.0), Sense::click());
+                let sense = if matches!(page, Page::Album(_)) {
+                    Sense::click_and_drag()
+                } else {
+                    Sense::click()
+                };
+                let (rect, response) = ui.allocate_exact_size(vec2(tile_width, 60.0), sense);
                 if ui.is_rect_visible(rect) {
                     let hovered = ui.rect_contains_pointer(rect);
                     let fill = if hovered {
@@ -295,6 +300,13 @@ fn quick_access(app: &mut App, ui: &mut egui::Ui) {
                 }
                 if response.clicked() {
                     app.actions.push(Action::Open(page.clone()));
+                }
+                if let Page::Album(id) = page {
+                    widgets::carry_album(ui, &response, || DragAlbum {
+                        id: id.clone(),
+                        title: name.clone(),
+                        image: image.clone(),
+                    });
                 }
                 if !liked && let Some(uri) = uri {
                     egui::Popup::context_menu(&response)
