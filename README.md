@@ -28,7 +28,7 @@ Tested with Navidrome on macOS. The macOS app is signed and notarized.
 - A [queue](docs/_guide/using-fastsonic.md#queue) you can reorder by dragging
   songs. Fastsonic remembers your place when you quit.
 - Synced lyrics from your server or LRCLIB. Click a line to jump to it.
-- Background playback, media keys and keyboard shortcuts.
+- Background playback, media keys, keyboard shortcuts and a sleep timer.
 - [Custom themes](docs/_reference/settings-and-files.md#custom-themes),
   a [mini player with Winamp skins](docs/_guide/winamp.md) and
   [MilkDrop visualizations](docs/_guide/milkdrop.md).
