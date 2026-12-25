@@ -66,24 +66,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             // visualizer was: a click moves to the next mode, unless that
             // has been turned off. The controls drawn after it take their
             // own clicks.
-            if app.settings.player_bar_vis_click {
-                let empty = ui.interact(
+            let empty = app.settings.player_bar_vis_click.then(|| {
+                ui.interact(
                     behind,
                     ui.id().with("player-bar-visualizer"),
                     Sense::click(),
-                );
-                // An open tooltip stays while the pointer is inside its
-                // widget's rect, and this one spans the bar: offer it only
-                // while the empty space itself is hovered, not the controls
-                // over it.
-                let empty = if empty.hovered() {
-                    empty.on_hover_text_at_pointer("Click to change the visualizer")
-                } else {
-                    empty
-                };
-                if empty.clicked() {
-                    app.actions.push(Action::CyclePlayerBarVis);
-                }
+                )
+            });
+            if empty.as_ref().is_some_and(egui::Response::clicked) {
+                app.actions.push(Action::CyclePlayerBarVis);
             }
             ui.painter().hline(
                 rect.x_range(),
@@ -114,7 +105,18 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     .layout(Layout::right_to_left(Align::Center)),
             );
             let transport_right = center.center().x + transport_width() / 2.0;
-            extras(app, &mut right_ui, now.as_ref(), transport_right);
+            let badge = extras(app, &mut right_ui, now.as_ref(), transport_right);
+            // An open tooltip stays while the pointer is inside its widget's
+            // rect, and this one spans the bar: offer it only while the empty
+            // space itself is hovered, not the controls over it. The format
+            // badge takes no clicks, so egui also calls the space behind it
+            // hovered; its own tooltip is the one to show there.
+            if let Some(empty) = empty
+                && empty.hovered()
+                && !badge.is_some_and(|badge| badge.hovered())
+            {
+                empty.on_hover_text_at_pointer("Click to change the visualizer");
+            }
         });
 }
 
@@ -906,7 +908,14 @@ fn full_screen_button_fits(room: f32) -> bool {
     room >= EXTRAS_WIDTH + 18.0 + theme::ICON_BUTTON_PAD + 6.0 + TRANSPORT_GAP
 }
 
-fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_right: f32) {
+/// The controls at the bar's right end. Gives the format badge, which has a
+/// tooltip but takes no clicks, when it is drawn.
+fn extras(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    now: Option<&NowPlaying>,
+    transport_right: f32,
+) -> Option<egui::Response> {
     let palette = app.palette;
     ui.spacing_mut().item_spacing.x = 6.0;
     let volume = now
@@ -1013,9 +1022,10 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
     {
         app.actions.push(Action::ToggleLyricsPanel);
     }
-    if listeners_button(app, ui, transport_right) {
-        format_badge(app, ui, now, transport_right);
+    if !listeners_button(app, ui, transport_right) {
+        return None;
     }
+    format_badge(app, ui, now, transport_right)
 }
 
 /// Listening activity, the first button to go in a narrow window after the
@@ -1048,15 +1058,17 @@ fn listeners_button(app: &mut App, ui: &mut egui::Ui, transport_right: f32) -> b
 /// The format the engine decodes the song loaded here from, outlined in
 /// the accent colour when it is lossless. It is the first thing on the
 /// right to give way in a narrow window.
-fn format_badge(app: &App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_right: f32) {
-    let Some(format) = app
+fn format_badge(
+    app: &App,
+    ui: &mut egui::Ui,
+    now: Option<&NowPlaying>,
+    transport_right: f32,
+) -> Option<egui::Response> {
+    let format = app
         .local
         .format
         .as_ref()
-        .filter(|format| now.is_some_and(|now| now.uri == format.uri))
-    else {
-        return;
-    };
+        .filter(|format| now.is_some_and(|now| now.uri == format.uri))?;
     let palette = app.palette;
     let colour = if format.lossless() {
         palette.accent
@@ -1071,7 +1083,7 @@ fn format_badge(app: &App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transpor
     let size = galley.size() + padding * 2.0;
     let left = ui.min_rect().left() - ui.spacing().item_spacing.x - size.x;
     if left - transport_right < TRANSPORT_GAP {
-        return;
+        return None;
     }
     let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
     let painter = ui.painter();
@@ -1083,7 +1095,7 @@ fn format_badge(app: &App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transpor
     );
     painter.galley(rect.min + padding, galley, colour);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &label));
-    response.on_hover_text(format_detail(format));
+    Some(response.on_hover_text(format_detail(format)))
 }
 
 /// What the badge's tooltip lists, leaving out what the engine does not
