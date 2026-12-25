@@ -541,6 +541,8 @@ pub struct App {
     scroll_accum: egui::Vec2,
     /// The speed still carrying the page after the fingers lifted.
     glide: Option<egui::Vec2>,
+    /// Where the pointer was when the glide started.
+    glide_at: Option<egui::Pos2>,
     /// Input time of the last scroll event, used to detect the end of a
     /// gesture.
     scroll_last_event: Option<f64>,
@@ -629,6 +631,9 @@ const GLIDE_STOP: f32 = 40.0;
 /// How long fingers may rest on the pad before lifting and still glide,
 /// in seconds: the span the release speed is measured over.
 const GLIDE_REST: f64 = 0.1;
+/// How far the pointer may drift, in points, before it ends a glide: room for
+/// a hand resting on a mouse, not enough to reach another pane unnoticed.
+const GLIDE_DRIFT: f32 = 8.0;
 
 impl App {
     pub fn new(waker: &Waker, dirs: AppDirs, settings: Settings, options: AppOptions) -> Self {
@@ -865,6 +870,7 @@ impl App {
             scroll_history: egui::util::History::new(2..16, 0.1),
             scroll_accum: egui::Vec2::ZERO,
             glide: None,
+            glide_at: None,
             scroll_last_event: None,
             scroll_lift_announced: false,
             autoscroll: crate::autoscroll::Autoscroll::default(),
@@ -8011,6 +8017,7 @@ impl App {
             && self
                 .scroll_last_event
                 .is_some_and(|at| now - at > SCROLL_GESTURE_GAP);
+        let pointer = ctx.input(|input| input.pointer.latest_pos());
         if first_pass && (ended || quiet) {
             // Only movement just before the lift carries on: fingers that
             // stopped and rested first leave nothing to glide on.
@@ -8032,9 +8039,14 @@ impl App {
                 }
             }
             self.glide = (velocity.length() > GLIDE_START).then_some(velocity);
+            self.glide_at = pointer;
             self.scroll_history.clear();
             self.scroll_accum = egui::Vec2::ZERO;
             self.scroll_last_event = None;
+        } else if self.glide.is_some() && drifted(self.glide_at, pointer) {
+            // egui scrolls whatever is under the pointer, so a glide that
+            // outlived a move would carry on in another pane.
+            self.glide = None;
         }
         if let Some(velocity) = self.glide {
             if raw == egui::Vec2::ZERO && first_pass {
@@ -8472,6 +8484,15 @@ fn cap_uris_around(uris: &[String], index: u32) -> (Vec<String>, u32) {
     let start = (index as usize).min(uris.len().saturating_sub(MAX_PLAYED_URIS));
     let end = (start + MAX_PLAYED_URIS).min(uris.len());
     (uris[start..end].to_vec(), index - start as u32)
+}
+
+/// Whether the pointer has left the spot a glide started at. One that left the
+/// window has nothing under it to scroll, so its glide ends too.
+fn drifted(from: Option<egui::Pos2>, to: Option<egui::Pos2>) -> bool {
+    match (from, to) {
+        (Some(from), Some(to)) => from.distance(to) > GLIDE_DRIFT,
+        (from, to) => from != to,
+    }
 }
 
 mod artist_liked;
@@ -13156,6 +13177,33 @@ mod tests {
         }
     }
 
+    /// A glide goes on where it started: it ends when the pointer moves to
+    /// another pane or out of the window, and outlasts the nudge of a hand.
+    #[test]
+    fn a_glide_ends_when_the_pointer_moves_away() {
+        let from = egui::pos2(100.0, 100.0);
+        for (event, glides) in [
+            (egui::Event::PointerMoved(egui::pos2(103.0, 98.0)), true),
+            (egui::Event::PointerMoved(egui::pos2(300.0, 100.0)), false),
+            (egui::Event::PointerGone, false),
+        ] {
+            let mut app = test_app("touchpad-glide-pointer");
+            let ctx = egui::Context::default();
+            app.glide = Some(egui::vec2(0.0, -600.0));
+            app.glide_at = Some(from);
+            for events in [vec![egui::Event::PointerMoved(from)], vec![event.clone()]] {
+                assert!(app.glide.is_some());
+                let input = egui::RawInput {
+                    events,
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| app.lock_scroll_axis(ui.ctx()));
+                output.textures_delta.clear();
+            }
+            assert_eq!(app.glide.is_some(), glides, "{event:?}");
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn touchpad_rest_does_not_start_glide() {
@@ -13232,6 +13280,13 @@ mod tests {
     fn a_slow_frame_is_not_taken_for_a_lift() {
         let mut app = test_app("touchpad-slow-frame");
         let ctx = egui::Context::default();
+        let pointer = egui::pos2(100.0, 100.0);
+        let over = egui::RawInput {
+            time: Some(-0.016),
+            events: vec![egui::Event::PointerMoved(pointer)],
+            ..Default::default()
+        };
+        ctx.run_ui(over, |_| {}).textures_delta.clear();
         x11_touchpad_frame(&ctx, &mut app, 0.0, 20.0, false);
         x11_touchpad_frame(&ctx, &mut app, 0.016, 20.0, false);
         std::thread::sleep(Duration::from_millis(200));
@@ -13239,6 +13294,7 @@ mod tests {
         assert!(app.glide.is_none(), "still scrolling, nothing glides");
         x11_touchpad_frame(&ctx, &mut app, 0.3, 0.0, false);
         assert!(app.glide.is_some(), "a quiet gap still lifts on X11");
+        assert_eq!(app.glide_at, Some(pointer), "it glides where that is");
     }
 
     /// A discarded pass runs the frame again without its events; the glide
