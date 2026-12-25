@@ -147,8 +147,8 @@ pub struct NowPlaying {
     pub repeat: RepeatMode,
     pub volume_percent: u8,
     pub can_control: bool,
-    /// The remembered song from the last session, shown paused before a
-    /// first press. Nothing is playing yet.
+    /// The remembered song from the last session, shown until the engine has
+    /// a song. Nothing is playing yet, even while a play waits to resume it.
     pub resuming: bool,
 }
 
@@ -1519,7 +1519,8 @@ impl App {
         }
     }
 
-    /// Last session's track, shown paused when no device is playing.
+    /// Last session's track, shown paused when no device is playing, and as
+    /// playing while the play that resumes it waits for the engine.
     fn resume_preview(&self) -> Option<NowPlaying> {
         let uri = self.resume_track.as_deref()?;
         let track = self.track_cache.get(util::uri_id(uri)?)?;
@@ -1539,7 +1540,7 @@ impl App {
             art_small: track.image(64).map(str::to_string),
             duration_ms: track.duration_ms,
             position_ms: self.resume_position_ms.min(track.duration_ms),
-            playing: false,
+            playing: self.held_play_starts_with(uri),
             loading: false,
             shuffle: self.shuffle_wanted,
             repeat: self.local_repeat(),
@@ -1566,6 +1567,26 @@ impl App {
         self.pending_fresh() && !self.pending_play_keys.is_empty()
     }
 
+    /// Whether a play waits for the engine to connect.
+    pub(crate) fn play_held(&self) -> bool {
+        self.queued_play.is_some()
+    }
+
+    fn held_play_starts_with(&self, uri: &str) -> bool {
+        self.play_held()
+            && self
+                .intent_track
+                .as_ref()
+                .is_some_and(|(intent, _)| intent == uri)
+    }
+
+    /// Whether there is something for Pause to stop: a song playing, or a
+    /// play waiting for the engine, whichever song the player shows. Play
+    /// has nothing to add to either.
+    fn playing_or_held(&self) -> bool {
+        self.play_held() || self.now_playing().is_some_and(|now| now.playing)
+    }
+
     fn pending_fresh(&self) -> bool {
         // A request queued behind a connecting engine stays pending for as
         // long as the engine may take; an ordinary request times out fast.
@@ -1583,6 +1604,18 @@ impl App {
     fn clear_play_pending(&mut self) {
         self.pending_play_keys.clear();
         self.pending_play_at = None;
+    }
+
+    /// Drops a play still waiting for the engine, with what was shown for
+    /// it, so nothing starts when the engine connects. Whether one waited.
+    fn cancel_queued_play(&mut self) -> bool {
+        if self.queued_play.take().is_none() {
+            return false;
+        }
+        self.intent_track = None;
+        self.assumed_context = None;
+        self.clear_play_pending();
+        true
     }
 
     /// The colour to tint the interface with, from the playing art.
@@ -1949,9 +1982,7 @@ impl App {
             }
             LocalPlayback::Failed(message) => {
                 self.local_ready = false;
-                if self.queued_play.take().is_some() {
-                    self.clear_play_pending();
-                }
+                self.cancel_queued_play();
                 self.toast_error(format!("Local playback: {message}"));
             }
             LocalPlayback::Connecting => {}
@@ -3031,7 +3062,7 @@ impl App {
         });
         let state = match &now {
             Some(now) if now.loading => PlayState::Buffering,
-            Some(now) if now.playing => PlayState::Playing,
+            Some(_) if self.playing_or_held() => PlayState::Playing,
             Some(now) if now.position_ms > 0 && !now.resuming => PlayState::Paused,
             _ => PlayState::Stopped,
         };
@@ -3193,7 +3224,7 @@ impl App {
         deck: &crate::skin::wmp::deck::Deck,
     ) {
         use crate::skin::wmp::deck::Command;
-        let playing = self.now_playing().is_some_and(|now| now.playing);
+        let playing = self.playing_or_held();
         match command {
             Command::Play if !playing => self.actions.push(Action::TogglePlay),
             Command::Pause if playing => self.actions.push(Action::TogglePlay),
@@ -3495,7 +3526,7 @@ impl App {
         let commands: Vec<ControlCommand> =
             std::mem::take(&mut *queue.lock().unwrap_or_else(|p| p.into_inner()));
         for command in commands {
-            let playing = self.now_playing().is_some_and(|now| now.playing);
+            let playing = self.playing_or_held();
             let action = match command {
                 ControlCommand::Show => Some(Action::ShowWindow),
                 ControlCommand::PlayPause => Some(Action::TogglePlay),
@@ -3541,7 +3572,7 @@ impl App {
             return;
         };
         for command in commands {
-            let playing = self.now_playing().is_some_and(|now| now.playing);
+            let playing = self.playing_or_held();
             let action = match command {
                 MediaCommand::Play => (!playing).then_some(Action::TogglePlay),
                 MediaCommand::Pause | MediaCommand::Stop => playing.then_some(Action::TogglePlay),
@@ -3608,7 +3639,7 @@ impl App {
         let now = self.now_playing();
         crate::thumbbar::ThumbState {
             has_track: now.is_some(),
-            playing: now.as_ref().is_some_and(|now| now.playing),
+            playing: self.playing_or_held(),
             can_control: now.as_ref().is_some_and(|now| now.can_control),
             dark,
         }
@@ -3619,9 +3650,10 @@ impl App {
             .now_playing()
             .and_then(|now| now.art_url)
             .and_then(|url| self.media_art_file(ctx, &url));
+        let playing = self.playing_or_held();
         let state = match self.now_playing() {
             Some(now) => MediaState {
-                playback: if now.playing {
+                playback: if playing {
                     Playback::Playing
                 } else if now.loading {
                     Playback::Loading
@@ -3652,7 +3684,6 @@ impl App {
         if let Some(controls) = &mut self.media_controls {
             controls.update(state);
         }
-        let playing = self.now_playing().is_some_and(|now| now.playing);
         if let Some(tray) = &mut self.tray {
             tray.set_playing(playing);
             // Changes the item only when the setting did.
@@ -5337,6 +5368,11 @@ impl App {
             return;
         }
         self.queued_play = None;
+        // Rule 9: the songs owed to the queue go out with this play, once.
+        if !request.restore_queued.is_empty() {
+            self.resume_queue.clear();
+            self.session_dirty = true;
+        }
         let load = local_load(&request, shuffle);
         self.local_list = load.context_uri.is_none().then(|| load.uris.clone());
         let shuffle_after = shuffle && load.shuffle.is_none() && !load.uris.is_empty();
@@ -5407,13 +5443,13 @@ impl App {
     ///
     /// Rule 9: the songs queued by hand travel with this play rather than
     /// being added once it has started, so the engine's first answer is the
-    /// whole queue and the panel never draws a resumed session short.
+    /// whole queue and the panel never draws a resumed session short. They
+    /// stay owed until it goes out: a play waiting for the engine can be
+    /// paused, or the app closed, before it starts.
     fn resume_last(&mut self) -> bool {
         let Some(track) = self.resume_track.clone() else {
             return false;
         };
-        let queued = std::mem::take(&mut self.resume_queue);
-        self.session_dirty = true;
         let mut request = match self.resume_context.clone() {
             // A radio was the songs it showed, which did not outlive the
             // session: the song plays on alone, still the radio's.
@@ -5438,7 +5474,7 @@ impl App {
             }
             None => PlayRequest::tracks(vec![track]),
         };
-        request.restore_queued = queued;
+        request.restore_queued = self.resume_queue.clone();
         request.restore_repeat = Some(self.local_repeat());
         request.position_ms = self.resume_position_ms;
         self.play_request(request, false);
@@ -5446,6 +5482,11 @@ impl App {
     }
 
     fn toggle_play(&mut self) {
+        // A play waiting for the engine counts as playing, so a press while
+        // it waits pauses it. The engine has no song yet to pause as well.
+        if self.cancel_queued_play() {
+            return;
+        }
         let playing = self.now_playing().map(|now| now.playing);
         if self.local.is_active() {
             self.backend.player(PlayerCommand::Toggle);
@@ -9674,6 +9715,138 @@ mod tests {
         app.toggle_play();
 
         assert!(app.queued_play.is_some());
+    }
+
+    /// An app started with a song to resume and two songs owed to the queue,
+    /// whose engine has not connected.
+    fn waiting_to_resume() -> App {
+        let mut app = headless_app();
+        app.resume_context = Some("sonic:playlist:pl1".into());
+        app.resume_track = Some("sonic:track:abc".into());
+        app.resume_position_ms = 19_566;
+        app.resume_queue = vec!["sonic:track:q1".into(), "sonic:track:q2".into()];
+        app.track_cache.insert(
+            "abc".into(),
+            crate::api::models::Track {
+                id: Some("abc".into()),
+                uri: "sonic:track:abc".into(),
+                duration_ms: 264_000,
+                ..Default::default()
+            },
+        );
+        app.backend.asked();
+        app
+    }
+
+    /// The engine comes up, and what the app then asks of it.
+    fn engine_connects(app: &mut App) -> Vec<PlayerCommand> {
+        app.handle_local(LocalState {
+            connected: true,
+            ..Default::default()
+        });
+        app.handle_playback(LocalPlayback::Ready);
+        app.backend.asked()
+    }
+
+    /// A play waiting for the engine shows as playing, with the pause button
+    /// rather than the spinner, and Pause cancels it: the engine connecting
+    /// later starts nothing.
+    #[test]
+    fn a_pause_cancels_a_play_waiting_for_the_engine() {
+        use crate::ui::player_bar::transport_shows_spinner;
+        let mut app = waiting_to_resume();
+        assert!(!app.now_playing().unwrap().playing);
+
+        app.toggle_play();
+        let now = app.now_playing().expect("the remembered song is shown");
+        assert!(app.play_held() && now.playing && now.resuming);
+        assert!(!transport_shows_spinner(&app, Some(&now)));
+        assert_eq!(app.playing_context_uri(), app.resume_context);
+
+        app.toggle_play();
+        let now = app.now_playing().expect("the remembered song is shown");
+        assert!(!app.play_held() && !now.playing);
+        assert!(!transport_shows_spinner(&app, Some(&now)));
+        assert!(!app.any_play_pending());
+        assert!(app.intent_track.is_none() && app.assumed_context.is_none());
+        assert_eq!(app.resume_position_ms, 19_566, "it keeps its place");
+        assert_eq!(engine_connects(&mut app), [], "nothing is left to start");
+        app.backend.shutdown();
+    }
+
+    /// Rule 9: the saved queue is owed until a play carries it out. A play
+    /// that waits for the engine has not, so it survives a pause and a second
+    /// Play, and closing the app meanwhile saves it again.
+    #[test]
+    fn the_saved_queue_outlives_a_play_cancelled_before_the_engine_connects() {
+        let mut app = waiting_to_resume();
+        let owed = app.resume_queue.clone();
+        app.toggle_play();
+        app.save_session();
+        app.flush_files();
+        let saved = SessionState::load(&app.dirs.session_file());
+        assert_eq!(saved.last_added_queue, owed, "closed while it waits");
+
+        app.toggle_play();
+        app.toggle_play();
+        let asked = engine_connects(&mut app);
+        let [PlayerCommand::Load(load)] = asked.as_slice() else {
+            panic!("one load resumes the session: {asked:?}");
+        };
+        assert_eq!(load.queued, owed);
+        assert!(app.resume_queue.is_empty(), "and it is owed only once");
+        app.backend.shutdown();
+    }
+
+    /// Only a play held for the engine keeps the pause button. A song picked
+    /// while the engine is up spins until the engine plays it.
+    #[test]
+    fn only_a_held_play_takes_the_spinner_away() {
+        use crate::ui::player_bar::transport_shows_spinner;
+        for connected in [true, false] {
+            let mut app = headless_app();
+            app.local.connected = connected;
+            app.start_play(PlayRequest::tracks(vec!["sonic:track:a".into()]), false);
+            assert_eq!(app.play_held(), !connected);
+            assert_eq!(
+                transport_shows_spinner(&app, app.now_playing().as_ref()),
+                connected
+            );
+            app.backend.shutdown();
+        }
+    }
+
+    /// Play and Pause asked for by name do what they say to a play that waits
+    /// for the engine, even when the player shows another song or none: Pause
+    /// cancels it, and Play leaves it waiting.
+    #[test]
+    fn a_play_command_never_cancels_a_waiting_play_and_a_pause_does() {
+        let ctx = egui::Context::default();
+        for mut app in [waiting_to_resume(), headless_app()] {
+            let queue: std::sync::Arc<std::sync::Mutex<Vec<ControlCommand>>> = Default::default();
+            app.control_commands = Some(std::sync::Arc::clone(&queue));
+            let send = |app: &mut App, command| {
+                queue.lock().expect("the queue").push(command);
+                app.handle_control_commands();
+                app.apply_actions(&ctx);
+            };
+            send(
+                &mut app,
+                ControlCommand::PlayUri("sonic:album:picked".into()),
+            );
+            assert!(app.play_held());
+            assert!(
+                app.now_playing().is_none_or(|now| !now.playing),
+                "the remembered song is not the one that waits"
+            );
+            send(&mut app, ControlCommand::Play);
+            assert!(app.play_held(), "Play leaves it waiting");
+            assert!(app.thumb_state(true).playing, "with Pause on offer");
+            send(&mut app, ControlCommand::Pause);
+            assert!(!app.play_held(), "Pause cancels it");
+            assert!(!app.thumb_state(true).playing);
+            app.backend.shutdown();
+        }
     }
 
     /// Previous and Next move a restored track without starting playback.

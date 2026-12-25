@@ -104,11 +104,7 @@ fn mini_transport(app: &mut App, view: &mut View, now: Option<&NowPlaying>, heig
         }
         match name {
             "previous" => app.actions.push(Action::Previous),
-            "play" => app.actions.push(if playing {
-                Action::Seek(0)
-            } else {
-                Action::TogglePlay
-            }),
+            "play" => super::press_play(app, playing),
             "pause" if now.is_some() => app.actions.push(Action::TogglePlay),
             "stop" if now.is_some() => {
                 if playing {

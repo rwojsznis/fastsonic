@@ -722,6 +722,15 @@ fn transport_width() -> f32 {
     TRANSPORT_WIDTHS.iter().sum::<f32>() + TRANSPORT_GAP * 4.0
 }
 
+/// Whether the transport draws its loading spinner in place of play/pause.
+/// It spins from a press of Play or a song pick until the engine reacts. A
+/// play held for a connecting engine has the pause button instead: the wait
+/// may be long, and Pause is what cancels it.
+pub(crate) fn transport_shows_spinner(app: &App, now: Option<&NowPlaying>) -> bool {
+    let loading = now.is_some_and(|now| now.loading);
+    (loading || app.any_play_pending()) && !app.play_held()
+}
+
 fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region: Rect) {
     let palette = app.palette;
     // Everything here is placed with explicit rects: egui's implicit rows
@@ -735,8 +744,7 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
     // cluster.
     let cy = region.center().y - 8.0;
     let enabled = now.is_some_and(|now| now.can_control) || app.is_connected();
-    let playing = now.is_some_and(|now| now.playing);
-    let loading = now.is_some_and(|now| now.loading);
+    let playing = app.play_held() || now.is_some_and(|now| now.playing);
     let shuffle = now.is_some_and(|now| now.shuffle);
     let repeat = now.map(|now| now.repeat).unwrap_or_default();
     let dim = if enabled {
@@ -801,7 +809,7 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
     }
 
     let disc = slot(widths[2]);
-    if loading || app.any_play_pending() {
+    if transport_shows_spinner(app, now) {
         let mut cell = centered(ui, disc);
         theme::circle_spinner(&mut cell, 36.0, palette.text, palette.window, "Loading…");
     } else {

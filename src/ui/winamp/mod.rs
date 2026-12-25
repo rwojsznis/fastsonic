@@ -731,11 +731,7 @@ fn shade_bar(
         }
         match name {
             "previous" => app.actions.push(Action::Previous),
-            "play" => app.actions.push(if playing {
-                Action::Seek(0)
-            } else {
-                Action::TogglePlay
-            }),
+            "play" => press_play(app, playing),
             "pause" if now.is_some() => app.actions.push(Action::TogglePlay),
             "stop" if now.is_some() => {
                 if playing {
@@ -1571,6 +1567,19 @@ fn windows_buttons(app: &mut App, view: &mut View) {
     }
 }
 
+/// Play on a playing song starts it over, as it did. A play waiting for the
+/// engine is starting already, and keeps the place it resumes from.
+fn press_play(app: &mut App, playing: bool) {
+    if app.play_held() {
+        return;
+    }
+    app.actions.push(if playing {
+        Action::Seek(0)
+    } else {
+        Action::TogglePlay
+    });
+}
+
 fn transport(app: &mut App, view: &mut View, now: Option<&NowPlaying>) {
     let playing = now.is_some_and(|now| now.playing);
     if view
@@ -1594,12 +1603,7 @@ fn transport(app: &mut App, view: &mut View, now: Option<&NowPlaying>) {
         .button(layout::PLAY, play, sprites::PLAY_PRESSED, "play")
         .clicked()
     {
-        // Play on a playing song starts it over, as it did.
-        if playing {
-            app.actions.push(Action::Seek(0));
-        } else {
-            app.actions.push(Action::TogglePlay);
-        }
+        press_play(app, playing);
     }
     let pause = if now.is_some() && !playing && !stopped(now) {
         sprites::PAUSE_PRESSED

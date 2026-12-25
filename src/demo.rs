@@ -4643,6 +4643,83 @@ mod tests {
         app.backend.shutdown();
     }
 
+    /// A play waiting for the engine has the pause button in the player bar,
+    /// where a spinner used to take its place, and Pause cancels it.
+    #[cfg(feature = "demo")]
+    #[test]
+    fn the_player_bar_offers_pause_while_a_play_waits() {
+        use egui::accesskit::{Action as AccessibleAction, Role};
+        let (ctx, mut app) = accessible_app("player-bar-held-play");
+        app.backend.set_offline(true);
+        apply_flags(&mut app, None, Some("resume"));
+        let press = |app: &mut App, label: &str| {
+            listeners_frame(&ctx, app, 1280.0, vec![]);
+            let tree = listeners_frame(&ctx, app, 1280.0, vec![]);
+            let button = accessible_node(&tree, label, Role::Button);
+            let click = accessible_action(button, AccessibleAction::Click, None);
+            listeners_frame(&ctx, app, 1280.0, vec![click]);
+        };
+        press(&mut app, "Play");
+        assert!(app.play_held(), "it waits for the engine");
+        press(&mut app, "Pause");
+        assert!(!app.play_held(), "and Pause cancels it");
+        press(&mut app, "Play");
+        assert!(app.play_held());
+        app.backend.shutdown();
+    }
+
+    /// The mini player's Play starts a playing song over. A play that still
+    /// waits for the engine is starting already: another press leaves it, and
+    /// the place it resumes from, alone.
+    #[cfg(feature = "demo")]
+    #[test]
+    fn the_mini_players_play_leaves_a_waiting_play_alone() {
+        use crate::skin::layout;
+        let (ctx, mut app) = accessible_app("winamp-held-play");
+        app.backend.set_offline(true);
+        apply_flags(&mut app, None, Some("resume,winamp,shade"));
+        let place = app.resume_position_ms;
+        assert!(place > 0);
+        let press = |app: &mut App, area: layout::Area| {
+            // The demo wears its skin at twice the size.
+            let at = egui::pos2(
+                (area.x * 2 + area.width) as f32,
+                (area.y * 2 + area.height) as f32,
+            );
+            let mut frames = vec![vec![], vec![egui::Event::PointerMoved(at)]];
+            frames.extend([true, false].map(|pressed| {
+                vec![egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }]
+            }));
+            frames.push(vec![egui::Event::PointerGone]);
+            for events in frames {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(550.0, 28.0),
+                    )),
+                    time: Some(ctx.input(|input| input.time) + 0.1),
+                    events,
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| app.frame_ui(ui));
+                output.textures_delta.clear();
+            }
+        };
+        press(&mut app, layout::SHADE_PLAY);
+        assert!(app.play_held());
+        press(&mut app, layout::SHADE_PLAY);
+        assert!(app.play_held());
+        assert_eq!(app.resume_position_ms, place);
+        press(&mut app, layout::SHADE_PAUSE);
+        assert!(!app.play_held(), "Pause cancels it here too");
+        app.backend.shutdown();
+    }
+
     /// How long the last of a few frames of a window of `size` asks to wait
     /// for the next one. The first ones settle start-up work that asks for
     /// frames of its own, and each is a second on from the last, so an
