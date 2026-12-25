@@ -68,7 +68,8 @@ from the system tray (menu bar or Dock on macOS). See
 ## Lyrics
 
 Press `L` or click the microphone. Click a synced line to jump to it, or
-scroll ahead and click **Follow** to return to the current line.
+scroll ahead and click **Follow** to return to the current line. If the
+lyrics time each word, the line fills as it is sung.
 
 In full screen, `Q` toggles the queue and `V` toggles
 [MilkDrop](milkdrop.md) behind the lyrics. Use `N` and `P` to change presets.

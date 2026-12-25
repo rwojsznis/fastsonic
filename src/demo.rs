@@ -913,7 +913,8 @@ pub(crate) fn demo_sound() -> Vec<f64> {
 }
 
 /// Words to go with the sample track, timed so that the one being sung
-/// sits mid-panel at the demo's playback position.
+/// sits mid-panel at the demo's playback position. Each word has a time of
+/// its own, evenly spread over its line, so the sung line fills.
 #[cfg(any(test, feature = "demo"))]
 fn sample_lyrics() -> crate::lyrics::Lyrics {
     let lines = [
@@ -935,9 +936,21 @@ fn sample_lyrics() -> crate::lyrics::Lyrics {
     crate::lyrics::Lyrics {
         lines: lines
             .iter()
-            .map(|(at_ms, text)| crate::lyrics::Line {
-                at_ms: Some(*at_ms),
-                text: (*text).to_string(),
+            .map(|(at_ms, text)| {
+                let starts =
+                    std::iter::once(0).chain(text.match_indices(' ').map(|(at, _)| at + 1));
+                let step = 5_600 / text.split(' ').count() as u32;
+                crate::lyrics::Line {
+                    at_ms: Some(*at_ms),
+                    text: (*text).to_string(),
+                    words: starts
+                        .zip(0..)
+                        .map(|(start, word)| crate::lyrics::Word {
+                            at_ms: at_ms + word * step,
+                            start,
+                        })
+                        .collect(),
+                }
             })
             .collect(),
         synced: true,

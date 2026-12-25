@@ -353,9 +353,9 @@ turned off in Windows, **Reduce motion** on macOS, or **Animations** turned
 off in GNOME. Each animation then shows where it ends at once: hovers and
 expanding sections change without easing, a jump to a place in a list lands
 there without scrolling, the player bar takes a new song's colour without
-fading, the lyrics jump to the sung line and light it without a fade, and
-rows make room for a dragged song without sliding. Spinners still turn, and
-the visualizers still follow the music.
+fading, the lyrics jump to the sung line and light it, or each word they
+time, without a fade, and rows make room for a dragged song without sliding.
+Spinners still turn, and the visualizers still follow the music.
 
 Windows and macOS are asked again about once a second, so changing the
 setting takes effect without a restart. On Linux the desktop portal reports

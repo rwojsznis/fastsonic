@@ -9017,6 +9017,7 @@ mod tests {
                     .map(|i| crate::lyrics::Line {
                         at_ms: Some(i * 5000),
                         text: format!("Autoscroll lyric line {i}"),
+                        ..Default::default()
                     })
                     .collect(),
                 synced: true,
@@ -14178,7 +14179,7 @@ mod tests {
 
     /// Draws that app 200 ms after its last frame, and answers how soon it
     /// wants to be drawn again: `Duration::MAX` when nothing moves.
-    fn lyrics_frame(ctx: &egui::Context, app: &mut App) -> Duration {
+    fn lyrics_frame(ctx: &egui::Context, app: &mut App, minimized: bool) -> Duration {
         let mut input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -14189,17 +14190,21 @@ mod tests {
         };
         let viewport = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
         viewport.fullscreen = Some(app.lyrics_fullscreen.is_some());
-        let mut output = ctx.run_ui(input, |ui| app.frame_ui(ui));
+        viewport.minimized = Some(minimized);
+        let mut output = ctx.run_ui(input, |ui| {
+            app.background_frame(ui.ctx());
+            app.frame_ui(ui);
+        });
         output.textures_delta.clear();
         output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
     }
 
     /// The same once the lyrics are in place and their scroll has ended.
-    fn settled_lyrics_frame(ctx: &egui::Context, app: &mut App) -> Duration {
+    fn settled_lyrics_frame(ctx: &egui::Context, app: &mut App, minimized: bool) -> Duration {
         for _ in 0..9 {
-            lyrics_frame(ctx, app);
+            lyrics_frame(ctx, app, minimized);
         }
-        lyrics_frame(ctx, app)
+        lyrics_frame(ctx, app, minimized)
     }
 
     /// Untimed lyrics while paused stop asking for repaints once they are
@@ -14217,12 +14222,13 @@ mod tests {
                     .map(|i| crate::lyrics::Line {
                         at_ms: None,
                         text: format!("Untimed lyric line {i}"),
+                        ..Default::default()
                     })
                     .collect();
                 let (ctx, mut app) = app_showing_lyrics(lines, false, fullscreen);
                 app.local.position_ms = position_ms;
                 assert_eq!(
-                    settled_lyrics_frame(&ctx, &mut app),
+                    settled_lyrics_frame(&ctx, &mut app, false),
                     Duration::MAX,
                     "still repainting ({what})"
                 );
@@ -14236,10 +14242,10 @@ mod tests {
                 );
 
                 app.local.position_ms = 120_000;
-                let scrolls = lyrics_frame(&ctx, &mut app) == Duration::ZERO;
+                let scrolls = lyrics_frame(&ctx, &mut app, false) == Duration::ZERO;
                 assert_eq!(scrolls, count == 80, "a seek ({what})");
                 assert_eq!(
-                    settled_lyrics_frame(&ctx, &mut app),
+                    settled_lyrics_frame(&ctx, &mut app, false),
                     Duration::MAX,
                     "still repainting after a seek ({what})"
                 );
@@ -14259,12 +14265,13 @@ mod tests {
                     .map(|i| crate::lyrics::Line {
                         at_ms: Some(i * 2_500),
                         text: format!("Timed lyric line {i}"),
+                        ..Default::default()
                     })
                     .collect();
                 let (ctx, mut app) = app_showing_lyrics(lines, true, fullscreen);
                 app.local.position_ms = position_ms;
                 assert_eq!(
-                    settled_lyrics_frame(&ctx, &mut app),
+                    settled_lyrics_frame(&ctx, &mut app, false),
                     Duration::MAX,
                     "still repainting ({what})"
                 );
@@ -14275,6 +14282,67 @@ mod tests {
                 );
                 app.backend.shutdown();
             }
+        }
+    }
+
+    /// Lyrics that time their words draw at the filling rate only while a
+    /// word fills in front of the reader: not while paused, minimised, closed
+    /// or scrolled away, before a line's first word or after its last, nor
+    /// with less motion asked for, when a word lights up whole.
+    #[test]
+    fn word_timed_lyrics_repaint_fast_only_while_a_word_fills() {
+        let filling = Duration::from_millis(33);
+        let mut lrc = String::from(
+            "[00:05]Before\n[00:10]<00:11>one <00:12>two <00:13>\n[00:20]Whole line\n",
+        );
+        for i in 0..80 {
+            lrc += &format!("[02:{:02}.{:02}]Later line {i}\n", i / 2, i % 2 * 50);
+        }
+        for fullscreen in [false, true] {
+            let lines = crate::lyrics::parse_lrc(&lrc);
+            let (ctx, mut app) = app_showing_lyrics(lines, true, fullscreen);
+            app.motion.pin(false);
+            // The clock stands where it is put, so each case can settle.
+            let delay = |app: &mut App, playback, position_ms, minimized| {
+                app.local.playback = playback;
+                app.local.position_ms = position_ms;
+                settled_lyrics_frame(&ctx, app, minimized)
+            };
+            let still = |what: &str, delay: Duration| {
+                let what = format!("{what} (fullscreen={fullscreen}): {delay:?}");
+                assert!(delay > filling * 3, "{what}");
+            };
+
+            let fast = delay(&mut app, Playback::Playing, 11_500, false);
+            assert_eq!(fast, filling, "a word is filling (fullscreen={fullscreen})");
+            for (what, playback, position_ms, minimized) in [
+                ("paused", Playback::Paused, 11_500, false),
+                ("minimised", Playback::Playing, 11_500, true),
+                ("before the first word", Playback::Playing, 10_200, false),
+                ("once the line is sung", Playback::Playing, 13_500, false),
+                ("a line without words", Playback::Playing, 21_000, false),
+            ] {
+                still(what, delay(&mut app, playback, position_ms, minimized));
+            }
+
+            // Reading on at the end of the song, the sung line out of view.
+            delay(&mut app, Playback::Playing, 150_000, false);
+            app.lyrics_following = false;
+            let away = delay(&mut app, Playback::Playing, 11_500, false);
+            still("scrolled away", away);
+            app.apply(Action::FollowLyrics, &ctx);
+            let back = delay(&mut app, Playback::Playing, 11_500, false);
+            assert_eq!(back, filling, "followed again (fullscreen={fullscreen})");
+
+            app.motion.pin(true);
+            let whole = delay(&mut app, Playback::Playing, 11_500, false);
+            still("less motion", whole);
+            app.motion.pin(false);
+
+            app.show_lyrics_panel = false;
+            app.lyrics_fullscreen = None;
+            still("closed", delay(&mut app, Playback::Playing, 11_500, false));
+            app.backend.shutdown();
         }
     }
 
