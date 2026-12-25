@@ -22,7 +22,7 @@
 //! the `Page<T>` the app expects is synthesised here by slicing.
 
 use crate::api::models::{
-    Album, Artist, ArtistRef, Image, Owner, Page, PlayableItem, Playlist, PlaylistItem,
+    Album, Artist, ArtistRef, DiscTitle, Image, Owner, Page, PlayableItem, Playlist, PlaylistItem,
     SearchResults, Track, TrackCount, User,
 };
 
@@ -337,8 +337,25 @@ pub fn album(album: &AlbumId3) -> Album {
         popularity: None,
         tracks: None,
         copyrights: Vec::new(),
+        disc_titles: disc_titles(album),
         starred: Some(album.starred.is_some()),
     }
+}
+
+/// The discs with a title of their own. Navidrome lists every disc of an
+/// album, most of them with an empty one.
+fn disc_titles(album: &AlbumId3) -> Vec<DiscTitle> {
+    album
+        .disc_titles
+        .iter()
+        .filter_map(|disc| {
+            let title = disc.title.trim();
+            Some(DiscTitle {
+                disc: u32::try_from(disc.disc).ok()?,
+                title: (!title.is_empty()).then(|| title.to_string())?,
+            })
+        })
+        .collect()
 }
 
 /// `YYYY-MM-DD` when the server knows the whole day, else the year.
@@ -736,6 +753,32 @@ mod tests {
             },
         ];
         assert_eq!(track(&song).artist_names(), "Kestrel, Someone Else");
+    }
+
+    /// Navidrome lists every disc of an album, with an empty title for one
+    /// that has none.
+    #[test]
+    fn an_album_carries_the_titles_its_discs_have() {
+        let album: AlbumId3 = serde_json::from_value(serde_json::json!({
+            "id": "al3",
+            "name": "Blue Harvest",
+            "discTitles": [
+                {"disc": 1, "title": ""},
+                {"disc": 2, "title": "Live in Lyon", "coverArt": "dc-al3:2"},
+            ],
+        }))
+        .unwrap();
+        assert_eq!(
+            super::album(&album).disc_titles,
+            [DiscTitle {
+                disc: 2,
+                title: "Live in Lyon".into(),
+            }]
+        );
+        assert!(
+            super::album(&AlbumId3::default()).disc_titles.is_empty(),
+            "a server without them"
+        );
     }
 
     #[test]

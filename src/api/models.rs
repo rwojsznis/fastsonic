@@ -197,6 +197,9 @@ pub struct Album {
     pub tracks: Option<Page<Track>>,
     #[serde(default, deserialize_with = "null_default")]
     pub copyrights: Vec<Copyright>,
+    /// The discs that have a title of their own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disc_titles: Vec<DiscTitle>,
     /// See [`Artist::starred`].
     #[serde(default)]
     pub starred: Option<bool>,
@@ -210,6 +213,16 @@ pub struct Copyright {
     #[serde(default, rename = "type")]
     #[serde(deserialize_with = "null_default")]
     pub kind: String,
+}
+
+/// What one disc of an album is called.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+pub struct DiscTitle {
+    #[serde(default)]
+    pub disc: u32,
+    #[serde(default)]
+    #[serde(deserialize_with = "null_default")]
+    pub title: String,
 }
 
 impl Album {

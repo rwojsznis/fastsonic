@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use egui::{Align, Layout, Rect, Sense, Vec2, pos2, vec2};
 
-use crate::api::models::{Album, Image, PlayableItem, Playlist, pick_image};
+use crate::api::models::{Album, DiscTitle, Image, PlayableItem, Playlist, pick_image};
 use crate::api::subsonic::convert;
 use crate::app::App;
 use crate::model::{
@@ -503,6 +503,9 @@ pub struct Table<'a> {
     pub can_load_more: bool,
     pub filter: &'a str,
     pub items_revision: u64,
+    /// The titles of an album's discs, for the headings above their songs;
+    /// empty for any other list.
+    pub disc_titles: &'a [DiscTitle],
 }
 
 #[derive(Clone)]
@@ -934,11 +937,43 @@ pub fn table(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
         .collect();
     let picked_positions = picked_positions(&table, &picked, &entry.visible);
     let rows = entry.visible.len();
+    // An album in its own order numbers each song within its disc, and one on
+    // several discs heads each disc's songs. A heading takes the height of a
+    // row between them. The songs keep their rows, which the selection, the
+    // keys and playback go by.
+    let discs = (matches!(table.page, Page::Album(_)) && entry.view_uris.is_none())
+        .then(|| disc_starts(table.items))
+        .flatten();
+    let numbered_by_disc = discs.is_some();
+    let discs = discs.unwrap_or_default();
+    let heading_slots: Vec<usize> = discs
+        .iter()
+        .enumerate()
+        .map(|(above, (row, _))| row + above)
+        .collect();
     let mut pick = None;
     let mut row_responses = Vec::new();
-    widgets::virtual_rows(ui, entry.visible.len(), row_height, |ui, row| {
+    // Past a heading at the edge there has to be a song for the keyboard to
+    // go to.
+    let past = usize::from(!discs.is_empty());
+    widgets::virtual_rows_past(ui, rows + discs.len(), row_height, past, |ui, slot| {
+        let row = match heading_slots.binary_search(&slot) {
+            Ok(heading) => {
+                let label = disc_label(discs[heading].1, table.disc_titles);
+                widgets::disc_heading(ui, &palette, row_height, &label);
+                return;
+            }
+            Err(above) => slot - above,
+        };
         let index = entry.visible[row];
         let (item, added_at, added_by) = &table.items[index];
+        let PlayableItem::Track(track) = item;
+        let tagged = track.track_number.filter(|number| *number > 0);
+        let number = match tagged.filter(|_| numbered_by_disc) {
+            Some(number) => number as usize,
+            None if sorted => row + 1,
+            None => index + 1,
+        };
         // Shift neighboring rows around the current drop slot.
         let shift = ui.ctx().animate_value_with_time(
             ui.id().with(("table-move-shift", row)),
@@ -958,7 +993,7 @@ pub fn table(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
                 } else {
                     index
                 },
-                number: Some(if sorted { row + 1 } else { index + 1 }),
+                number: Some(number),
                 item,
                 context: &context,
                 show_cover,
@@ -1090,6 +1125,42 @@ pub fn table(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
             table.page,
             table.can_load_more && !table.loading,
         );
+    }
+}
+
+/// Where each disc of an album starts, as the row of its first song and its
+/// number; empty when the album is all on its first. A song with no disc
+/// number heads nothing and stays where the server listed it: before the
+/// first disc's heading, or among the songs of the disc above it.
+///
+/// `None` when a disc comes back after another, which nothing keeps a server
+/// from listing: no one heading has its songs under it then, and their
+/// numbers would repeat with nothing to tell them apart.
+fn disc_starts(items: &[TableItem]) -> Option<Vec<(usize, u32)>> {
+    let mut starts: Vec<(usize, u32)> = Vec::new();
+    for (row, (PlayableItem::Track(track), _, _)) in items.iter().enumerate() {
+        let Some(disc) = track.disc_number.filter(|disc| *disc > 0) else {
+            continue;
+        };
+        if starts.last().is_some_and(|(_, above)| *above == disc) {
+            continue;
+        }
+        if starts.iter().any(|(_, headed)| *headed == disc) {
+            return None;
+        }
+        starts.push((row, disc));
+    }
+    if matches!(starts[..], [(_, 1)]) {
+        starts.clear();
+    }
+    Some(starts)
+}
+
+/// What a disc's heading says: `Disc 2`, and the disc's title if it has one.
+fn disc_label(disc: u32, titles: &[DiscTitle]) -> String {
+    match titles.iter().find(|title| title.disc == disc) {
+        Some(DiscTitle { title, .. }) => format!("Disc {disc}: {title}"),
+        None => format!("Disc {disc}"),
     }
 }
 
@@ -1382,6 +1453,7 @@ pub fn top_songs(app: &mut App, ui: &mut egui::Ui) {
             can_load_more: false,
             filter: "",
             items_revision: app.home.top_songs_generation,
+            disc_titles: &[],
         },
     );
 }
@@ -1508,6 +1580,7 @@ pub fn playlist(app: &mut App, ui: &mut egui::Ui, id: &str) {
                     can_load_more: page.items.can_load_more(),
                     filter: &page.filter,
                     items_revision: page.items.revision,
+                    disc_titles: &[],
                 },
             );
         }
@@ -1693,6 +1766,7 @@ pub fn album(app: &mut App, ui: &mut egui::Ui, id: &str) {
                     can_load_more: page.tracks.can_load_more(),
                     filter: "",
                     items_revision: page.tracks.revision,
+                    disc_titles: &album.disc_titles,
                 },
             );
             ui.add_space(24.0);
@@ -1937,6 +2011,7 @@ pub fn liked(app: &mut App, ui: &mut egui::Ui) {
             can_load_more,
             filter: &filter,
             items_revision: app.library.liked.revision,
+            disc_titles: &[],
         },
     );
 }
@@ -2065,6 +2140,8 @@ mod tests {
         height: f32,
         editable: bool,
         items_revision: u64,
+        page: Page,
+        disc_titles: Vec<DiscTitle>,
     }
 
     impl KeyboardTable {
@@ -2080,10 +2157,64 @@ mod tests {
                 height: 600.0,
                 editable: false,
                 items_revision: 0,
+                page: Page::Playlist("test".into()),
+                disc_titles: Vec::new(),
+            }
+        }
+
+        /// The page of an album of `songs`, as `(disc, track number)`.
+        fn album(songs: &[(u32, u32)]) -> Self {
+            Self {
+                items: disc_tracks(songs),
+                page: Page::Album("test".into()),
+                ..Self::new()
             }
         }
 
         fn frame(&mut self, events: Vec<egui::Event>) -> egui::accesskit::TreeUpdate {
+            let output = self.run(events);
+            output.platform_output.accesskit_update.unwrap()
+        }
+
+        /// The texts on screen from the top down, each with the middle of
+        /// its line, without the filter field and the headings of the columns.
+        fn texts(&mut self) -> Vec<(String, f32)> {
+            fn collect(shape: &egui::epaint::Shape, found: &mut Vec<(String, f32)>) {
+                match shape {
+                    egui::epaint::Shape::Text(text) => found.push((
+                        text.galley.text().to_string(),
+                        text.pos.y + text.galley.rect.center().y,
+                    )),
+                    egui::epaint::Shape::Vec(shapes) => {
+                        shapes.iter().for_each(|shape| collect(shape, found));
+                    }
+                    _ => {}
+                }
+            }
+            self.run(vec![]);
+            let output = self.run(vec![]);
+            let mut found = Vec::new();
+            for clipped in &output.shapes {
+                collect(&clipped.shape, &mut found);
+            }
+            let top = found
+                .iter()
+                .find_map(|(text, y)| (text == "#").then_some(*y))
+                .expect("the headings of the columns");
+            found.retain(|(text, y)| *y > top + 10.0 && !text.is_empty());
+            found.sort_by(|a, b| a.1.total_cmp(&b.1));
+            found
+        }
+
+        /// The number each song on screen has, from the top down.
+        fn numbers(&mut self) -> Vec<u32> {
+            self.texts()
+                .iter()
+                .filter_map(|(text, _)| text.parse().ok())
+                .collect()
+        }
+
+        fn run(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
             let mut output = self.ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(
@@ -2109,7 +2240,10 @@ mod tests {
                             Table {
                                 items: &self.items,
                                 context: RowContext::Context {
-                                    uri: "sonic:playlist:test".into(),
+                                    uri: match &self.page {
+                                        Page::Album(id) => convert::album_uri(id),
+                                        _ => "sonic:playlist:test".into(),
+                                    },
                                     editable_playlist: self
                                         .editable
                                         .then(|| ("test".to_string(), None)),
@@ -2118,19 +2252,20 @@ mod tests {
                                 show_cover: true,
                                 show_added: false,
                                 show_added_by: false,
-                                page: Page::Playlist("test".into()),
+                                page: self.page.clone(),
                                 loading: false,
                                 error: None,
                                 can_load_more: false,
                                 filter: &self.filter,
                                 items_revision: self.items_revision,
+                                disc_titles: &self.disc_titles,
                             },
                         );
                     });
                 },
             );
             output.textures_delta.clear();
-            output.platform_output.accesskit_update.unwrap()
+            output
         }
 
         fn focus_song(&mut self, name: &str) -> egui::accesskit::NodeId {
@@ -2679,6 +2814,197 @@ mod tests {
         );
     }
 
+    /// Songs as `(disc, track number)`, in that order; 0 is a disc nobody
+    /// tagged.
+    fn disc_tracks(songs: &[(u32, u32)]) -> Vec<TableItem> {
+        songs
+            .iter()
+            .map(|&(disc, number)| {
+                let track = Track {
+                    id: Some(format!("d{disc}t{number}")),
+                    name: format!("Song {disc}.{number}"),
+                    uri: format!("sonic:track:d{disc}t{number}"),
+                    disc_number: (disc > 0).then_some(disc),
+                    track_number: Some(number),
+                    ..Track::default()
+                };
+                (PlayableItem::Track(track), None, None)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn each_disc_of_an_album_starts_where_its_first_song_is() {
+        let starts = |songs: &[(u32, u32)]| disc_starts(&disc_tracks(songs));
+        assert_eq!(
+            starts(&[(1, 1), (1, 2), (1, 3), (2, 1), (2, 2), (3, 1)]),
+            Some(vec![(0, 1), (3, 2), (5, 3)])
+        );
+        assert_eq!(
+            starts(&[(1, 1), (1, 2), (1, 3), (2, 4), (2, 5)]),
+            Some(vec![(0, 1), (3, 2)]),
+            "numbering that runs on across the discs"
+        );
+        assert_eq!(
+            starts(&[(1, 1), (1, 2)]),
+            Some(Vec::new()),
+            "one disc needs no heading"
+        );
+        assert_eq!(
+            starts(&[(2, 1), (2, 2)]),
+            Some(vec![(0, 2)]),
+            "a second disc without the first says so"
+        );
+        assert_eq!(starts(&[]), Some(Vec::new()));
+    }
+
+    /// A server that sorts by disc lists the songs without a disc number
+    /// first. They stay above the first heading, and hide no other.
+    #[test]
+    fn a_song_without_a_disc_number_heads_nothing() {
+        let starts = |songs: &[(u32, u32)]| disc_starts(&disc_tracks(songs));
+        assert_eq!(
+            starts(&[(0, 7), (1, 1), (1, 2), (2, 1)]),
+            Some(vec![(1, 1), (3, 2)])
+        );
+        assert_eq!(
+            starts(&[(1, 1), (0, 2), (1, 3), (2, 1)]),
+            Some(vec![(0, 1), (3, 2)])
+        );
+        assert_eq!(starts(&[(0, 1), (0, 2), (1, 3)]), Some(Vec::new()));
+        assert_eq!(starts(&[(0, 1), (0, 2)]), Some(Vec::new()));
+    }
+
+    #[test]
+    fn an_album_on_two_discs_heads_each_and_numbers_songs_within_their_disc() {
+        let mut table = KeyboardTable::album(&[(1, 1), (1, 2), (2, 1), (2, 2)]);
+        table.disc_titles = vec![DiscTitle {
+            disc: 2,
+            title: "Live".into(),
+        }];
+        let songs_and_discs = |table: &mut KeyboardTable| -> Vec<String> {
+            table
+                .texts()
+                .into_iter()
+                .map(|(text, _)| text)
+                .filter(|text| text.starts_with("Song ") || text.starts_with("Disc "))
+                .collect()
+        };
+        assert_eq!(
+            songs_and_discs(&mut table),
+            [
+                "Disc 1",
+                "Song 1.1",
+                "Song 1.2",
+                "Disc 2: Live",
+                "Song 2.1",
+                "Song 2.2"
+            ]
+        );
+        assert_eq!(table.numbers(), [1, 2, 1, 2]);
+        let tree = table.frame(vec![]);
+        let mut headings: Vec<_> = tree
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == egui::accesskit::Role::Heading)
+            .filter_map(|(_, node)| node.value().or(node.label()))
+            .collect();
+        headings.sort_unstable();
+        assert_eq!(headings, ["Disc 1", "Disc 2: Live"]);
+
+        // Sorted, the discs' songs are mixed, so they go by their place.
+        table.app.table_sorts.insert(
+            table.page.clone(),
+            TableSort {
+                column: SortColumn::Title,
+                ascending: false,
+            },
+        );
+        assert_eq!(
+            songs_and_discs(&mut table),
+            ["Song 2.2", "Song 2.1", "Song 1.2", "Song 1.1"]
+        );
+        assert_eq!(table.numbers(), [1, 2, 3, 4]);
+    }
+
+    /// A song keeps the number it is tagged with, so a gap shows, and one
+    /// without a number takes its place in the list.
+    #[test]
+    fn an_album_on_one_disc_has_no_headings_and_keeps_its_songs_numbers() {
+        let mut table = KeyboardTable::album(&[(1, 2), (1, 3), (1, 7), (1, 0)]);
+        assert_eq!(table.numbers(), [2, 3, 7, 4]);
+        assert!(!table.texts().iter().any(|(text, _)| text.contains("Disc")));
+    }
+
+    #[test]
+    fn a_playlist_of_songs_from_several_discs_has_no_disc_headings() {
+        let mut table = KeyboardTable::album(&[(1, 1), (2, 1), (2, 2)]);
+        table.page = Page::Playlist("test".into());
+        assert_eq!(table.numbers(), [1, 2, 3]);
+        assert!(!table.texts().iter().any(|(text, _)| text.contains("Disc")));
+    }
+
+    /// Nothing makes a server list an album disc by disc. One that goes by
+    /// the track numbers alone would get a heading above every song.
+    #[test]
+    fn discs_listed_in_turns_get_no_headings() {
+        let mut table = KeyboardTable::album(&[(1, 1), (2, 1), (1, 2), (2, 2)]);
+        assert_eq!(disc_starts(&table.items), None);
+        assert_eq!(table.numbers(), [1, 2, 3, 4]);
+        assert!(!table.texts().iter().any(|(text, _)| text.contains("Disc")));
+    }
+
+    /// The arrow keys go from the last song of a disc to the first of the
+    /// next and back, wherever the window ends: also right between the last
+    /// song and the heading, where the heading is the next thing in the list
+    /// and takes no focus.
+    #[test]
+    fn the_arrow_keys_cross_a_disc_heading_at_the_edge_of_the_window() {
+        let songs: Vec<(u32, u32)> = (1..=3)
+            .map(|number| (1, number))
+            .chain((1..=6).map(|number| (2, number)))
+            .collect();
+        let mut table = KeyboardTable::album(&songs);
+        table.height = 2000.0;
+        let shown = table.texts();
+        let at = |label: &str| {
+            shown
+                .iter()
+                .find_map(|(text, y)| (text == label).then_some(*y))
+                .unwrap_or_else(|| panic!("{label} is not drawn: {shown:?}"))
+        };
+        // Headings sit centred in their slot, four slots apart.
+        let slot = (at("Disc 2") - at("Disc 1")) / 4.0;
+        let between = at("Disc 1") + 3.5 * slot;
+        for past in -6..=6 {
+            let mut table = KeyboardTable::album(&songs);
+            table.height = between + past as f32;
+            table.focus_song("Song 1.3");
+            let down = (3..=6).map(|row| (egui::Key::ArrowDown, row));
+            let up = (2..=5).rev().map(|row| (egui::Key::ArrowUp, row));
+            for (key, row) in down.chain(up) {
+                table.key(key);
+                let (disc, number) = songs[row];
+                let song = format!("Play Song {disc}.{number},");
+                let focused = table.focused_label();
+                assert!(focused.starts_with(&song), "{past}: {song} {focused}");
+                assert_eq!(
+                    table.app.picked_rows(&table.page),
+                    Some(&[row].into_iter().collect())
+                );
+            }
+            table.key(egui::Key::ArrowDown);
+            table.app.actions.clear();
+            table.key(egui::Key::Enter);
+            assert!(
+                matches!(table.app.actions.as_slice(),
+                    [Action::PlayFromRow { uri, index: 3, .. }] if uri == "sonic:track:d2t1"),
+                "{:?}",
+                table.app.actions
+            );
+        }
+    }
+
     #[test]
     fn sorted_view_context_keeps_playlist_remove_rights() {
         let uris: Arc<[String]> = Arc::from(["sonic:track:a".to_string()]);
@@ -2987,6 +3313,7 @@ mod tests {
                         popularity: None,
                         tracks: None,
                         copyrights: vec![],
+                        disc_titles: Vec::new(),
                         starred: None,
                     }),
                     popularity: None,

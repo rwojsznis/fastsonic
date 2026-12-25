@@ -398,10 +398,18 @@ pub fn paint_vertical_gradient(ui: &Ui, rect: Rect, top: Color32, bottom: Color3
 
 /// Lays out only the rows that intersect the visible area of the enclosing
 /// scroll view. Every row must occupy exactly `row_height`.
-pub fn virtual_rows(
+pub fn virtual_rows(ui: &mut Ui, count: usize, row_height: f32, row: impl FnMut(&mut Ui, usize)) {
+    virtual_rows_past(ui, count, row_height, 0, row);
+}
+
+/// [`virtual_rows`] with `past` more rows laid out beyond each edge, for a
+/// list where the neighbour the keyboard would go to can be a row that takes
+/// no focus.
+pub fn virtual_rows_past(
     ui: &mut Ui,
     count: usize,
     row_height: f32,
+    past: usize,
     mut row: impl FnMut(&mut Ui, usize),
 ) {
     if count == 0 {
@@ -413,6 +421,7 @@ pub fn virtual_rows(
     let start_y = ui.cursor().top();
     let width = ui.available_width();
     let (first, last) = laid_out_rows(clip, start_y, count, row_height);
+    let (first, last) = (first.saturating_sub(past), (last + past).min(count));
     if first > 0 {
         ui.allocate_space(vec2(width, first as f32 * row_height));
     }
@@ -2658,6 +2667,29 @@ pub fn table_header(
     clicked
 }
 
+/// The heading of one disc of an album, as tall as the song rows it stands
+/// between: a disc where their numbers are, and `label` where their titles
+/// start.
+pub fn disc_heading(ui: &mut Ui, palette: &Palette, height: f32, label: &str) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let number = Rect::from_min_size(rect.min + vec2(8.0, 0.0), vec2(44.0, height));
+    theme::paint_icon(ui, Icon::Disc, number, 16.0, palette.secondary);
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .id_salt(("disc-heading", label))
+            .max_rect(Rect::from_min_max(
+                number.right_top(),
+                rect.max - vec2(12.0, 0.0),
+            ))
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    let response = theme::text(&mut child, label, theme::semibold(14.0), palette.text);
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_role(egui::accesskit::Role::Heading);
+    });
+}
+
 /// Lays out text limited to `max_rows` lines, ending with an ellipsis.
 pub fn ellipsized(
     ui: &Ui,
@@ -4466,6 +4498,29 @@ mod tests {
             painted.windows(2).all(|pair| pair[1] == pair[0] + 1),
             "visible indices must be consecutive"
         );
+    }
+
+    /// A row that takes no focus can be the neighbour at either edge, so the
+    /// one past it has to be there too.
+    #[test]
+    fn virtual_rows_past_lay_out_that_many_more_at_each_edge() {
+        let rows = |clip: Rect, past| {
+            let mut painted = Vec::new();
+            run(vec2(400.0, 800.0), clip, Vec::new(), |ui| {
+                virtual_rows_past(ui, 12, 40.0, past, |ui, index| {
+                    painted.push(index);
+                    ui.allocate_space(vec2(400.0, 40.0));
+                });
+            });
+            painted
+        };
+        // Rows 5 and 6 fill the window from edge to edge.
+        let clip = Rect::from_min_max(pos2(0.0, 200.0), pos2(400.0, 280.0));
+        assert_eq!(rows(clip, 0), [4, 5, 6, 7]);
+        assert_eq!(rows(clip, 1), [3, 4, 5, 6, 7, 8]);
+        // There is nothing past the ends of the list.
+        let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 480.0));
+        assert_eq!(rows(clip, 1), (0..12).collect::<Vec<_>>());
     }
 
     #[test]

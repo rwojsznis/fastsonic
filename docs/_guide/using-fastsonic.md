@@ -131,6 +131,12 @@ comes from an OpenSubsonic server's release date, and only when it falls in
 the year the album shows; an album tagged only with its year shows the year
 again.
 
+## Albums on several discs
+
+An album on more than one disc has a heading above each disc's songs, with the
+disc's title if your server knows one, and its songs are numbered within their
+disc. Sorting the album takes the headings away.
+
 ## Discography
 
 An artist's discography can be narrowed to Albums, Singles & EPs,

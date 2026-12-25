@@ -32,8 +32,8 @@ use std::time::Instant;
 use jiff::{SignedDuration, Timestamp};
 
 use crate::api::models::{
-    Album, Artist, ArtistRef, Image, Owner, Page as ApiPage, PlayHistory, PlayableItem, Playlist,
-    PlaylistItem, SavedAlbum, SavedTrack, SearchResults, Track, TrackCount, User,
+    Album, Artist, ArtistRef, DiscTitle, Image, Owner, Page as ApiPage, PlayHistory, PlayableItem,
+    Playlist, PlaylistItem, SavedAlbum, SavedTrack, SearchResults, Track, TrackCount, User,
 };
 use crate::api::subsonic::convert::{ART_SIZES, album_uri, artist_uri, playlist_uri, track_uri};
 use crate::app::App;
@@ -365,6 +365,14 @@ fn album(index: usize) -> Album {
         popularity: None,
         tracks: None,
         copyrights: Vec::new(),
+        // `discTitles`: the second disc of the two-disc album has a name.
+        disc_titles: match index {
+            5 => vec![DiscTitle {
+                disc: 2,
+                title: "Asleep Versions".into(),
+            }],
+            _ => Vec::new(),
+        },
         starred: Some(starred_album(index)),
         id,
     }

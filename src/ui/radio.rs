@@ -156,6 +156,7 @@ pub fn radio(app: &mut App, ui: &mut egui::Ui, seed: &str) {
             can_load_more: false,
             filter: "",
             items_revision: generation,
+            disc_titles: &[],
         },
     );
 }
