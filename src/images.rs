@@ -300,6 +300,20 @@ impl ArtLoader {
         )
     }
 
+    /// Whether artwork has finished loading or failed to, or is not art
+    /// this loader fetches, so covers further down a list may be asked for.
+    pub fn is_settled(&self, url: &str) -> bool {
+        !handled(url)
+            || matches!(
+                self.inner
+                    .entries
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(url),
+                Some(Entry::Ready { .. } | Entry::Failed(_))
+            )
+    }
+
     /// Marks artwork as visible so size-based eviction keeps it stable.
     pub fn touch(&self, url: &str) {
         if let Some(Entry::Ready { last_used, .. }) = self
@@ -1737,6 +1751,40 @@ mod tests {
                 .lock()
                 .expect("the entries")
                 .contains_key(local)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Covers further down a list wait for those on screen to settle:
+    /// arrived or failed, never still on their way.
+    #[test]
+    fn artwork_is_settled_once_it_arrives_or_fails() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime to hand the loader");
+        let dir = std::env::temp_dir().join(format!("fastsonic-settled-{}", std::process::id()));
+        let loader = backdrop_loader(&runtime, dir.clone());
+        let ctx = egui::Context::default();
+        let url = "sonic:art:64:on-screen";
+        assert!(!loader.is_settled(url), "never asked for");
+        assert!(loader.prefetch(&ctx, url));
+        assert!(!loader.is_settled(url), "still on its way");
+        for settled in [
+            Entry::Failed("gone".into()),
+            Entry::Ready {
+                bytes: None,
+                last_used: Instant::now(),
+                retained: 0,
+            },
+        ] {
+            let mut entries = loader.inner.entries.lock().expect("the entries");
+            entries.insert(url.to_string(), settled);
+            drop(entries);
+            assert!(loader.is_settled(url));
+        }
+        assert!(
+            loader.is_settled("file:///tmp/cover.jpg"),
+            "not art this loader fetches"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

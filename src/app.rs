@@ -7363,8 +7363,8 @@ impl App {
     }
 
     /// Whether the system reports the connection as metered or charged by
-    /// use, so automatic downloads wait.
-    fn metered(&self) -> bool {
+    /// use, so automatic downloads and fetching ahead wait.
+    pub(crate) fn metered(&self) -> bool {
         self.power.conditions().metered
     }
 
@@ -15541,6 +15541,106 @@ mod tests {
             !app.backend.art().prefetch(&ctx, url),
             "an unmetered connection should have started the download"
         );
+    }
+
+    /// The queue and the Albums and Artists grids ask for the covers a little
+    /// past those on screen, each at the very size its row then draws, and
+    /// for none on a metered connection.
+    #[test]
+    fn lists_load_covers_ahead_except_on_a_metered_connection() {
+        use crate::api::models::{Album, Artist, PlayableItem, SavedAlbum, Track};
+        use crate::api::subsonic::convert::{art_images_for, art_url};
+        use crate::images::request_for;
+        const COUNT: usize = 200;
+        let id = |list: &str, index: usize| format!("{list}{index}");
+        // Each list, its cover's size, one just below the window and one far
+        // past its reach.
+        for (list, points, below, far) in [
+            ("queue", 36.0, 12, 60),
+            ("albums", 148.0, 12, 60),
+            ("artists", 148.0, 12, 60),
+        ] {
+            for metered in [true, false] {
+                let mut app = headless_app();
+                change_power(&app, |conditions| conditions.metered = metered);
+                let album = |index: usize| Album {
+                    id: id("albums", index),
+                    images: art_images_for(&id(list, index)),
+                    ..Default::default()
+                };
+                app.queue.queue = (0..COUNT)
+                    .map(|index| {
+                        PlayableItem::Track(Track {
+                            uri: format!("sonic:track:{index}"),
+                            album: Some(album(index)),
+                            ..Default::default()
+                        })
+                    })
+                    .collect();
+                app.library.albums.items = (0..COUNT)
+                    .map(|index| SavedAlbum {
+                        album: album(index),
+                        ..Default::default()
+                    })
+                    .collect();
+                app.library.artists.items = (0..COUNT)
+                    .map(|index| Artist {
+                        id: id("artists", index),
+                        images: art_images_for(&id(list, index)),
+                        ..Default::default()
+                    })
+                    .collect();
+                let art = app.backend.art().clone();
+                let ctx = egui::Context::default();
+                app.attach(&ctx);
+                let draw = |app: &mut App| {
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(800.0, 500.0),
+                        )),
+                        ..Default::default()
+                    };
+                    let mut output = ctx.run_ui(input, |ui| match list {
+                        "queue" => crate::ui::queue::side_panel(app, ui),
+                        "albums" => crate::ui::library::show(app, ui, Page::Albums),
+                        _ => crate::ui::library::show(app, ui, Page::Artists),
+                    });
+                    output.textures_delta.clear();
+                    std::thread::sleep(Duration::from_millis(2));
+                };
+                let request =
+                    |index: usize| request_for(&art_url(&id(list, index), 64), points).into_owned();
+                // With no server to ask, every cover settles by failing.
+                let draw_until_settled = |app: &mut App, index: usize| {
+                    let started = Instant::now();
+                    while !art.is_settled(&request(index)) {
+                        assert!(
+                            started.elapsed() < Duration::from_secs(10),
+                            "{list}: cover {index} was never asked for"
+                        );
+                        draw(app);
+                    }
+                };
+                draw_until_settled(&mut app, 0);
+                if metered {
+                    for _ in 0..20 {
+                        draw(&mut app);
+                    }
+                    assert!(
+                        art.prefetch(&ctx, &request(below)),
+                        "{list}: cover {below} is off screen, and nobody asks for it"
+                    );
+                } else {
+                    draw_until_settled(&mut app, below);
+                    assert!(
+                        art.prefetch(&ctx, &request(far)),
+                        "{list}: cover {far} is too far to ask for yet"
+                    );
+                }
+                app.backend.shutdown();
+            }
+        }
     }
 
     /// The daily update check waits for a connection that is not metered,

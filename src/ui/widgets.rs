@@ -12,6 +12,8 @@ use crate::util;
 
 pub const CARD_WIDTH: f32 = 172.0;
 pub const CARD_GAP: f32 = 14.0;
+/// The side of a card's cover, 12 points in from the card's edges.
+const CARD_ART: f32 = CARD_WIDTH - 24.0;
 pub const PAGE_PADDING: f32 = 24.0;
 
 /// Draws an image (or a placeholder) in a square.
@@ -156,9 +158,9 @@ fn paint_ready_cover_url(
         || paint_nearest_copy(ui, cover, art)
 }
 
-/// The pixels `rect` covers on the display, along its longer side.
-fn drawn_pixels(ui: &Ui, rect: Rect) -> f32 {
-    rect.width().max(rect.height()) * ui.ctx().pixels_per_point()
+/// The pixels a cover of `size` covers on the display, along its longer side.
+fn drawn_pixels(ui: &Ui, size: Vec2) -> f32 {
+    size.max_elem() * ui.ctx().pixels_per_point()
 }
 
 /// Paints the copy of `cover`'s artwork already on the GPU that is nearest
@@ -170,7 +172,7 @@ fn paint_nearest_copy(ui: &Ui, cover: CoverAt<'_>, art: Option<&crate::images::A
     let Some(art) = art else {
         return false;
     };
-    let pixels = crate::images::cover_pixels(drawn_pixels(ui, cover.rect));
+    let pixels = crate::images::cover_pixels(drawn_pixels(ui, cover.rect.size()));
     let Some(uri) = art.nearest_copy(cover.url, pixels) else {
         return false;
     };
@@ -277,11 +279,7 @@ pub fn playing_cover(
     }
 }
 
-/// Paints `cover`'s artwork from a copy scaled on the CPU to the pixels it
-/// covers, so the GPU holds no more than the screen shows and fine detail
-/// survives. A cover-art request is first asked of the server at the size
-/// those pixels want, unless `asked` says otherwise. Artwork the loader
-/// does not fetch is drawn as it is.
+/// Paints `cover`'s artwork from its [`cover_copy`], if there is one yet.
 fn paint_cover_url(
     ui: &Ui,
     cover: CoverAt<'_>,
@@ -289,7 +287,27 @@ fn paint_cover_url(
     asked: Asked,
 ) -> bool {
     let CoverAt { url, rect, corner } = cover;
-    let pixels = drawn_pixels(ui, rect);
+    let Some(texture) = cover_copy(ui, url, rect.size(), art, asked) else {
+        return false;
+    };
+    paint_cover_texture(ui, texture, rect, corner);
+    true
+}
+
+/// A copy of `url`'s artwork scaled on the CPU to the pixels a cover of
+/// `size` covers, so the GPU holds no more than the screen shows and fine
+/// detail survives. Asks for the copy, and the artwork, while there is none.
+/// A cover-art request is first asked of the server at the size those pixels
+/// want, unless `asked` says otherwise. Artwork the loader does not fetch is
+/// used as it is.
+fn cover_copy(
+    ui: &Ui,
+    url: &str,
+    size: Vec2,
+    art: Option<&crate::images::ArtLoader>,
+    asked: Asked,
+) -> Option<egui::load::SizedTexture> {
+    let pixels = drawn_pixels(ui, size);
     let source = match asked {
         Asked::ForThePixels => crate::images::request_for(url, pixels),
         Asked::AsGiven => std::borrow::Cow::Borrowed(url),
@@ -303,9 +321,8 @@ fn paint_cover_url(
     let image = egui::Image::new(uri)
         .texture_options(crate::images::COVER_TEXTURE)
         .show_loading_spinner(false);
-    let Ok(egui::load::TexturePoll::Ready { texture }) = image.load_for_size(ui.ctx(), rect.size())
-    else {
-        return false;
+    let Ok(egui::load::TexturePoll::Ready { texture }) = image.load_for_size(ui.ctx(), size) else {
+        return None;
     };
     match art {
         Some(art) => {
@@ -325,8 +342,7 @@ fn paint_cover_url(
         // as soon as egui holds the texture.
         None => crate::images::forget_decoded(ui.ctx(), uri),
     }
-    paint_cover_texture(ui, texture, rect, corner);
-    true
+    Some(texture)
 }
 
 /// Fills `rect` with `texture`, cropped to its centre.
@@ -396,11 +412,7 @@ pub fn virtual_rows(
     let clip = ui.clip_rect();
     let start_y = ui.cursor().top();
     let width = ui.available_width();
-    // Retain a neighbour on either side so Tab can focus it and scroll it in.
-    let first = (((clip.top() - start_y) / row_height).floor().max(0.0) as usize)
-        .min(count)
-        .saturating_sub(1);
-    let last = (((clip.bottom() - start_y) / row_height).ceil().max(0.0) as usize + 1).min(count);
+    let (first, last) = laid_out_rows(clip, start_y, count, row_height);
     if first > 0 {
         ui.allocate_space(vec2(width, first as f32 * row_height));
     }
@@ -411,6 +423,178 @@ pub fn virtual_rows(
         ui.allocate_space(vec2(width, (count - last) as f32 * row_height));
     }
     ui.spacing_mut().item_spacing = previous_spacing;
+}
+
+/// The rows [`virtual_rows`] lays out, as a range's start and end: those
+/// that meet `clip`, with a neighbour on either side so Tab can focus it
+/// and scroll it in.
+fn laid_out_rows(clip: Rect, start_y: f32, count: usize, row_height: f32) -> (usize, usize) {
+    let first = (((clip.top() - start_y) / row_height).floor().max(0.0) as usize)
+        .min(count)
+        .saturating_sub(1);
+    let last = (((clip.bottom() - start_y) / row_height).ceil().max(0.0) as usize + 1).min(count);
+    (first, last)
+}
+
+/// The rows wholly inside `clip`, as a range's start and end. A row's cover
+/// lies within the row, so the list paints, and so asks for, the cover of
+/// every one of them. A row only partly on screen, or one [`laid_out_rows`]
+/// adds for Tab, may have its cover outside the clip, where nothing asks
+/// for it.
+fn whole_rows(clip: Rect, start_y: f32, count: usize, row_height: f32) -> (usize, usize) {
+    let row = |y: f32| ((y - start_y) / row_height).max(0.0);
+    let first = (row(clip.top()).ceil() as usize).min(count);
+    let last = (row(clip.bottom()).floor() as usize).clamp(first, count);
+    (first, last)
+}
+
+/// How far past the rows on screen song covers are fetched and made, in
+/// heights of the visible list each way.
+const COVERS_AHEAD: f32 = 2.0;
+
+/// The same reach for card grids, whose covers are larger and many to a row.
+const CARDS_AHEAD: f32 = 1.0;
+
+/// How many covers ahead of a list may be on their way at once. The server
+/// is the listener's own and may be a small one that scales each cover as it
+/// is asked for: with a long line there, the covers of a row scrolled to
+/// next would wait behind it.
+const AHEAD_AT_ONCE: usize = 8;
+
+/// Fetches and makes the covers of the songs within two screens above and
+/// below those [`virtual_rows`] lays out, so a song scrolled into view shows
+/// its cover at once instead of a placeholder. Call it just before
+/// `virtual_rows`, with the same row count and height; `item` gives the song
+/// in a row.
+pub fn warm_row_covers<'a>(
+    ui: &Ui,
+    app: &App,
+    count: usize,
+    row_height: f32,
+    compact: bool,
+    item: impl Fn(usize) -> Option<&'a PlayableItem>,
+) {
+    let size = row_cover_size(compact);
+    let url = |row: usize| item(row)?.image(64);
+    warm_covers(ui, app, (count, 1), row_height, COVERS_AHEAD, size, url);
+}
+
+/// Fetches and makes the covers of the cards within a screen above and below
+/// those [`virtual_wrapped_cards`] lays out, by the same rules as
+/// [`warm_row_covers`]. Call it just before `virtual_wrapped_cards`, with the
+/// same card count and height; `url` gives the cover of a card.
+pub fn warm_card_covers<'a>(
+    ui: &Ui,
+    app: &App,
+    count: usize,
+    card_height: f32,
+    url: impl Fn(usize) -> Option<&'a str>,
+) {
+    let columns = grid_columns(ui.available_width());
+    let url = |index: usize| if index < count { url(index) } else { None };
+    warm_covers(
+        ui,
+        app,
+        (count.div_ceil(columns), columns),
+        card_height + CARD_GAP,
+        CARDS_AHEAD,
+        CARD_ART,
+        url,
+    );
+}
+
+/// Fetches and makes the covers `screens` heights of the visible list above
+/// and below the rows on screen, `size` points wide. `rows` is the count of
+/// rows and how many covers each holds; `url` gives a cover by its index.
+///
+/// The rows wholly on screen come first: nothing further is asked for until
+/// their own covers have arrived. Nothing is fetched ahead on a metered
+/// connection.
+fn warm_covers<'a>(
+    ui: &Ui,
+    app: &App,
+    rows: (usize, usize),
+    row_height: f32,
+    screens: f32,
+    size: f32,
+    url: impl Fn(usize) -> Option<&'a str>,
+) {
+    let (count, per_row) = rows;
+    if count == 0 || per_row == 0 || row_height <= 0.0 || app.metered() {
+        return;
+    }
+    let clip = ui.clip_rect();
+    let start_y = ui.cursor().top();
+    let size = Vec2::splat(size);
+    let art = app.backend.art();
+    // The request the list makes for the cover, at the size it draws it.
+    let pixels = drawn_pixels(ui, size);
+    let settled = |url: &str| art.is_settled(&crate::images::request_for(url, pixels));
+    let (first, last) = whole_rows(clip, start_y, count, row_height);
+    if !(first * per_row..last * per_row)
+        .filter_map(&url)
+        .all(settled)
+    {
+        return;
+    }
+    let reach = clip.height() * screens;
+    let rows_at = |shift: f32| {
+        let clip = clip.translate(vec2(0.0, shift));
+        laid_out_rows(clip, start_y, count, row_height)
+    };
+    let (above, below) = (rows_at(-reach).0, rows_at(reach).1);
+    let ahead = rows_ahead(first, last, above, below)
+        .flat_map(|row| row * per_row..(row + 1) * per_row)
+        .filter_map(&url);
+    // The cover scaler makes the copies asked for last first, so the nearest
+    // are asked for last here, and those on screen after them by the list.
+    for url in covers_to_ask_for(ahead, settled).into_iter().rev() {
+        cover_copy(ui, url, size, Some(art), Asked::ForThePixels);
+    }
+}
+
+/// The rows within `above..below` but outside `first..last` whose covers are
+/// fetched ahead, the nearest first.
+fn rows_ahead(
+    first: usize,
+    last: usize,
+    above: usize,
+    below: usize,
+) -> impl Iterator<Item = usize> {
+    let farthest = first.saturating_sub(above).max(below.saturating_sub(last));
+    (1..=farthest).flat_map(move |distance| {
+        let up = first.checked_sub(distance).filter(|row| *row >= above);
+        let down = Some(last + distance - 1).filter(|row| *row < below);
+        up.into_iter().chain(down)
+    })
+}
+
+/// The covers of `ahead`, each once, up to where [`AHEAD_AT_ONCE`] of them
+/// are on their way.
+fn covers_to_ask_for<'a>(
+    ahead: impl Iterator<Item = &'a str>,
+    settled: impl Fn(&str) -> bool,
+) -> Vec<&'a str> {
+    let mut covers = Vec::new();
+    let mut on_their_way = 0;
+    for url in ahead {
+        if covers.contains(&url) {
+            continue;
+        }
+        if !settled(url) {
+            if on_their_way == AHEAD_AT_ONCE {
+                break;
+            }
+            on_their_way += 1;
+        }
+        covers.push(url);
+    }
+    covers
+}
+
+/// The side of a song row's cover.
+fn row_cover_size(compact: bool) -> f32 {
+    if compact { 36.0 } else { 40.0 }
 }
 
 /// A wrapping grid of cards, laid out row by row so only visible cards are
@@ -426,9 +610,7 @@ pub fn virtual_wrapped_cards(
     }
     let spacing = CARD_GAP / 2.0;
     let row_width = ui.available_width().max(CARD_WIDTH);
-    let cards_per_row = ((row_width + spacing) / (CARD_WIDTH + spacing))
-        .floor()
-        .max(1.0) as usize;
+    let cards_per_row = grid_columns(row_width);
     let row_count = count.div_ceil(cards_per_row);
     // CARD_GAP is already in the row height. Do not also inherit item_spacing.y.
     let previous_spacing = ui.spacing().item_spacing;
@@ -448,6 +630,16 @@ pub fn virtual_wrapped_cards(
         ui.allocate_space(vec2(row_width, CARD_GAP));
     });
     ui.spacing_mut().item_spacing = previous_spacing;
+}
+
+/// How many cards a row of [`virtual_wrapped_cards`] `width` points wide
+/// holds.
+fn grid_columns(width: f32) -> usize {
+    let spacing = CARD_GAP / 2.0;
+    let width = width.max(CARD_WIDTH);
+    ((width + spacing) / (CARD_WIDTH + spacing))
+        .floor()
+        .max(1.0) as usize
 }
 
 /// Asks for the next page when the user scrolls near the end of a list.
@@ -1672,7 +1864,7 @@ fn track_row_contents(
     }
     // Cover.
     if cols.cover > 0.0 {
-        let size = if row.compact { 36.0 } else { 40.0 };
+        let size = row_cover_size(row.compact);
         let cover_rect = Rect::from_center_size(
             pos2(x + size / 2.0 + 2.0, rect.center().y),
             Vec2::splat(size),
@@ -2565,7 +2757,7 @@ pub fn card_row_height(ui: &mut Ui) -> f32 {
     const TITLE_GAP: f32 = 10.0;
     const SUBTITLE_GAP: f32 = 2.0;
     const BOTTOM_PAD: f32 = 8.0;
-    let image_size = CARD_WIDTH - 2.0 * PAD;
+    let image_size = CARD_ART;
     let title_font = theme::semibold(14.0);
     let subtitle_font = theme::regular(12.5);
     let (title_row, subtitle_row) = ui.fonts_mut(|fonts| {
@@ -2597,7 +2789,7 @@ pub fn card(
     const TITLE_GAP: f32 = 10.0;
     const SUBTITLE_GAP: f32 = 2.0;
     const BOTTOM_PAD: f32 = 8.0;
-    let image_size = CARD_WIDTH - 2.0 * PAD;
+    let image_size = CARD_ART;
     let text_width = image_size;
     let title_font = theme::semibold(14.0);
     let subtitle_font = theme::regular(12.5);
@@ -3531,6 +3723,111 @@ mod tests {
             "too late"
         );
         assert_eq!(stand_in(None, next, 10.5), None);
+    }
+
+    /// Covers are fetched two screens past the rows on screen each way,
+    /// nearest first, and never for a row wholly on screen or past the list.
+    #[test]
+    fn covers_ahead_reach_two_screens_each_way_nearest_first() {
+        let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 100.0));
+        // Scrolled 50 rows of 10 points down a list of 100.
+        let rows_at = |shift: f32| {
+            let clip = clip.translate(vec2(0.0, shift));
+            laid_out_rows(clip, -500.0, 100, 10.0)
+        };
+        assert_eq!(rows_at(0.0), (49, 61));
+        let (first, last) = whole_rows(clip, -500.0, 100, 10.0);
+        assert_eq!((first, last), (50, 60));
+        let reach = clip.height() * COVERS_AHEAD;
+        let (above, below) = (rows_at(-reach).0, rows_at(reach).1);
+        assert_eq!((above, below), (29, 81));
+        let ahead: Vec<usize> = rows_ahead(first, last, above, below).collect();
+        assert_eq!(ahead.len(), 42);
+        assert_eq!(&ahead[..2], &[49, 60], "the nearest first");
+        assert_eq!(&ahead[40..], &[29, 80], "the farthest last");
+        assert!(ahead.iter().all(|row| !(first..last).contains(row)));
+        // At the top of the list only the rows below are fetched.
+        let ahead: Vec<usize> = rows_ahead(0, 10, 0, 31).collect();
+        assert_eq!(ahead, (10..31).collect::<Vec<_>>());
+        // A list shorter than the screen fetches nothing more.
+        assert_eq!(rows_ahead(0, 5, 0, 5).count(), 0);
+    }
+
+    /// Covers are fetched ahead once those of the rows wholly on screen have
+    /// arrived. The list paints, and so asks for, the cover of each of those
+    /// rows, but not of a row whose cover is off screen: the one
+    /// `virtual_rows` lays out on either side for Tab, or one only partly on
+    /// screen. Waiting on those would wait forever.
+    #[test]
+    fn covers_ahead_wait_only_for_covers_the_list_asks_for() {
+        let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 100.0));
+        // Scrolled 50.5 rows of 10 points down a list of 100, so rows 50
+        // and 60 are half on screen and 49 and 61 wholly off it.
+        let start_y = -505.0;
+        assert_eq!(laid_out_rows(clip, start_y, 100, 10.0), (49, 62));
+        let (first, last) = whole_rows(clip, start_y, 100, 10.0);
+        assert_eq!((first, last), (51, 60));
+        for row in first..last {
+            let top = start_y + row as f32 * 10.0;
+            assert!(
+                clip.top() <= top && top + 10.0 <= clip.bottom(),
+                "row {row}"
+            );
+        }
+        let ahead: Vec<usize> = rows_ahead(first, last, 29, 82).collect();
+        assert_eq!(&ahead[..4], &[50, 60, 49, 61], "the nearest first");
+        // A list shorter than a row waits for nothing, and fetches every
+        // row within reach.
+        let sliver = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 5.0));
+        let (first, last) = whole_rows(sliver, -502.0, 100, 10.0);
+        assert_eq!(first, last);
+        let mut ahead: Vec<usize> = rows_ahead(first, last, 48, 53).collect();
+        ahead.sort_unstable();
+        assert_eq!(ahead, (48..53).collect::<Vec<_>>());
+    }
+
+    /// A small server is never asked for a long line of covers nobody sees
+    /// yet: only the nearest few are on their way at once, an album's cover
+    /// counting once however many of its songs are ahead, and those that
+    /// have arrived make room for the next.
+    #[test]
+    fn only_a_few_covers_ahead_are_on_their_way_at_once() {
+        let urls: Vec<String> = (0..40).map(|n| format!("cover{n}")).collect();
+        // Two songs to an album.
+        let ahead = || urls.iter().flat_map(|url| [url.as_str(), url.as_str()]);
+        assert_eq!(
+            covers_to_ask_for(ahead(), |_| false),
+            &urls[..AHEAD_AT_ONCE]
+        );
+        let arrived = |url: &str| urls[..5].iter().any(|arrived| arrived == url);
+        assert_eq!(
+            covers_to_ask_for(ahead(), arrived),
+            &urls[..5 + AHEAD_AT_ONCE]
+        );
+        assert_eq!(covers_to_ask_for(ahead(), |_| true), urls);
+    }
+
+    /// The covers fetched ahead of a card grid are counted in its own
+    /// columns.
+    #[test]
+    fn card_grids_fetch_covers_by_their_own_columns() {
+        assert_eq!(grid_columns(100.0), 1);
+        assert_eq!(grid_columns(CARD_WIDTH * 2.0 + CARD_GAP / 2.0), 2);
+        assert_eq!(grid_columns(CARD_WIDTH * 2.0 + CARD_GAP / 2.0 - 1.0), 1);
+        let (mut tops, mut width) = (Vec::new(), 0.0);
+        let size = vec2(800.0, 400.0);
+        run(
+            size,
+            Rect::from_min_size(pos2(0.0, 0.0), size),
+            Vec::new(),
+            |ui| {
+                width = ui.available_width();
+                virtual_wrapped_cards(ui, 40, 180.0, |ui, _| tops.push(ui.min_rect().top()));
+            },
+        );
+        let first_row = tops.iter().take_while(|top| (**top - tops[0]).abs() < 0.5);
+        assert_eq!(first_row.count(), grid_columns(width));
+        assert!(grid_columns(width) > 1);
     }
 
     /// Covers are painted below their pixel size while a larger copy

@@ -119,6 +119,10 @@ cover ID with `getPlaylist`.
 `getCoverArt` requests use fixed sizes from 64 to 1280 pixels. Fastsonic
 caches each size separately under a `sonic:art:` key without credentials.
 
+The queue and the Albums and Artists pages also fetch the covers a little above
+and below the visible ones, a few at a time. On metered Windows connections
+covers load only as they come into view.
+
 Desktop media controls get a local file (`file://` on Linux). Fastsonic
 fetches a 640-pixel cover if needed, except on metered Windows connections.
 

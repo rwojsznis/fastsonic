@@ -21,6 +21,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, page: Page) {
         Page::Albums => {
             let card_height = widgets::card_row_height(ui);
             let count = app.library.albums.items.len();
+            widgets::warm_card_covers(ui, app, count, card_height, |index| {
+                pick_image(&app.library.albums.items.get(index)?.album.images, 300)
+            });
             widgets::virtual_wrapped_cards(ui, count, card_height, |ui, index| {
                 let album = app.library.albums.items[index].album.clone();
                 let id = album.id.clone();
@@ -70,6 +73,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, page: Page) {
         Page::Artists => {
             let card_height = widgets::card_row_height(ui);
             let count = app.library.artists.items.len();
+            widgets::warm_card_covers(ui, app, count, card_height, |index| {
+                pick_image(&app.library.artists.items.get(index)?.images, 300)
+            });
             widgets::virtual_wrapped_cards(ui, count, card_height, |ui, index| {
                 let artist = app.library.artists.items[index].clone();
                 let id = artist.id.clone();
