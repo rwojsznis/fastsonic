@@ -188,12 +188,14 @@ pub enum ApiRequest {
         uris: Vec<String>,
         /// The picked rows, when only those copies of a song the playlist
         /// holds more than once go; empty removes every copy of `uris`.
-        rows: Vec<crate::api::models::RemovedRow>,
+        rows: Vec<crate::api::models::PickedRow>,
         snapshot_id: Option<String>,
     },
     ReorderPlaylist {
         playlist_id: String,
-        range_start: u32,
+        /// The rows to bring together, in the playlist's order.
+        rows: Vec<crate::api::models::PickedRow>,
+        /// Before which row, counted before the move.
         insert_before: u32,
         snapshot_id: Option<String>,
     },
@@ -285,6 +287,16 @@ impl ApiRequest {
                 | Self::MyPlaylists { .. }
                 | Self::PlaylistSample { .. }
                 | Self::NowPlaying { .. }
+        )
+    }
+
+    /// Whether this changes which songs a playlist holds, or their order.
+    fn edits_playlist(&self) -> bool {
+        matches!(
+            self,
+            Self::AddToPlaylist { .. }
+                | Self::RemoveFromPlaylist { .. }
+                | Self::ReorderPlaylist { .. }
         )
     }
 }
@@ -859,6 +871,8 @@ struct Worker {
     scrobbler: Arc<Mutex<Scrobbler>>,
     signing_in: bool,
     account: Option<String>,
+    /// The last edit of a playlist's songs, for the next one to wait for.
+    playlist_edit: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Worker {
@@ -894,6 +908,7 @@ impl Worker {
             scrobbler: Arc::new(Mutex::new(Scrobbler::new())),
             signing_in: false,
             account: None,
+            playlist_edit: None,
         }
     }
 
@@ -1425,7 +1440,7 @@ impl Worker {
 
     // ---- api ----------------------------------------------------------------
 
-    fn dispatch(&self, request: ApiRequest) {
+    fn dispatch(&mut self, request: ApiRequest) {
         let replace = match &request {
             ApiRequest::UpdatePlaylist {
                 previous_cover: Some(url),
@@ -1440,7 +1455,15 @@ impl Worker {
         let background = request.background();
         let events = self.events.clone();
         let waker = self.waker.clone();
-        tokio::spawn(async move {
+        // Most edits of a playlist read its songs and write them back. One
+        // that read them before the edit asked for just before it had landed
+        // would undo it, so they go one at a time, in the order asked.
+        let edits_playlist = request.edits_playlist();
+        let before = self.playlist_edit.take_if(|_| edits_playlist);
+        let task = tokio::spawn(async move {
+            if let Some(before) = before {
+                let _ = before.await;
+            }
             let _background_permit = if background {
                 background_api.acquire_owned().await.ok()
             } else {
@@ -1476,6 +1499,9 @@ impl Worker {
             let _ = events.send(Event::Api(Box::new(response)));
             waker.wake();
         });
+        if edits_playlist {
+            self.playlist_edit = Some(task);
+        }
     }
 
     fn accent(&self, url: String) {
@@ -1695,12 +1721,12 @@ async fn handle(
         },
         ApiRequest::ReorderPlaylist {
             playlist_id,
-            range_start,
+            rows,
             insert_before,
             ..
         } => ApiResponse::PlaylistItemsChanged {
             result: client
-                .reorder_playlist(&playlist_id, range_start, insert_before)
+                .reorder_playlist(&playlist_id, &rows, insert_before)
                 .await
                 .map(|playlist| playlist.snapshot_id),
             id: playlist_id,
@@ -2064,6 +2090,139 @@ mod tests {
                 .is_none()
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A signed-in worker for the server at `base`, and what it reports.
+    fn worker(name: &str, base: &str) -> (Worker, std::sync::mpsc::Receiver<Event>) {
+        let root = std::env::temp_dir().join(format!("fastsonic-{name}-{}", std::process::id()));
+        let dirs = AppDirs {
+            config: root.join("config"),
+            state: root.join("state"),
+            cache: root.join("cache"),
+        };
+        let http = crate::http_client_builder().build().unwrap();
+        let art = ArtLoader::new(
+            http.clone(),
+            http.clone(),
+            tokio::runtime::Handle::current(),
+            dirs.art_cache_dir(),
+        );
+        let (events, received) = std::sync::mpsc::channel();
+        let (commands, _) = mpsc::unbounded_channel();
+        let worker = Worker::new(
+            dirs,
+            EngineConfig::default(),
+            http.clone(),
+            http,
+            art,
+            Arc::default(),
+            events,
+            commands,
+            Waker::default(),
+        );
+        worker
+            .client
+            .set_credentials(Some(Credentials::from_pair(base, "me", "salt", "token")));
+        (worker, received)
+    }
+
+    /// Edits of a playlist asked for together, before the first has its
+    /// answer: a move reads the songs and writes them back, so each must
+    /// read what the one before it wrote. A move is one read and one write
+    /// however many rows it brings together.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn playlist_edits_go_one_at_a_time_in_the_order_asked() {
+        use crate::api::models::PickedRow;
+        use crate::api::subsonic::headers::tests::{Listener, reply};
+
+        let songs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(
+            ["a", "b", "c", "d", "e"].map(String::from).to_vec(),
+        ));
+        let held = Arc::clone(&songs);
+        let server = Listener::with_body("127.0.0.1", move |head, body| {
+            let form = String::from_utf8_lossy(body);
+            let form = reqwest::Url::parse(&format!("http://form/?{form}")).unwrap();
+            let sent = |name: &str| -> Vec<String> {
+                form.query_pairs()
+                    .filter(|(key, _)| key == name)
+                    .map(|(_, value)| value.into_owned())
+                    .collect()
+            };
+            let mut songs = held.lock().unwrap();
+            if head.contains("/rest/createplaylist") {
+                *songs = sent("songId");
+            } else if head.contains("/rest/updateplaylist") {
+                songs.extend(sent("songIdToAdd"));
+            }
+            let entry: Vec<_> = songs
+                .iter()
+                .map(|id| serde_json::json!({ "id": id, "title": id }))
+                .collect();
+            drop(songs);
+            if head.contains("/rest/getplaylist") {
+                // Time for another edit's read to queue up behind this one.
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let answer = serde_json::json!({ "subsonic-response": {
+                "status": "ok",
+                "playlist": { "id": "p", "name": "Mine", "entry": entry },
+            }});
+            reply(
+                "200 OK",
+                "Content-Type: application/json\r\n",
+                &answer.to_string(),
+            )
+        });
+        let (mut worker, events) = worker("playlist-edits", &server.base);
+
+        let row = |id: &str, position| PickedRow {
+            uri: convert::track_uri(id),
+            position,
+            copy: 0,
+        };
+        let moved = |rows, insert_before| ApiRequest::ReorderPlaylist {
+            playlist_id: "p".into(),
+            rows,
+            insert_before,
+            snapshot_id: None,
+        };
+        worker.dispatch(moved(vec![row("b", 1), row("d", 3)], 0));
+        // Where "a" sits once the first move has landed.
+        worker.dispatch(moved(vec![row("a", 2)], 5));
+        worker.dispatch(ApiRequest::AddToPlaylist {
+            playlist_id: "p".into(),
+            playlist_name: "Mine".into(),
+            uris: vec![convert::track_uri("f")],
+            position: None,
+        });
+        for _ in 0..3 {
+            let Ok(Event::Api(response)) = events.recv_timeout(Duration::from_secs(20)) else {
+                panic!("three edits have three answers");
+            };
+            assert!(
+                matches!(
+                    *response,
+                    ApiResponse::PlaylistItemsChanged { result: Ok(_), .. }
+                ),
+                "{response:?}"
+            );
+        }
+        assert_eq!(*songs.lock().unwrap(), ["b", "d", "c", "e", "a", "f"]);
+        let calls: Vec<String> = server
+            .heads()
+            .iter()
+            .filter_map(|head| Some(head.split_once("/rest/")?.1.split_once(".view")?.0.into()))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                "getplaylist",
+                "createplaylist",
+                "getplaylist",
+                "createplaylist",
+                "updateplaylist"
+            ]
+        );
     }
 
     #[test]

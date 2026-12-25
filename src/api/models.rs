@@ -676,14 +676,35 @@ pub struct Radio {
     pub songs: Vec<Track>,
 }
 
-/// One picked row of a playlist to remove: the song, the position it was
-/// seen at, and which copy of the song it was (0 for the first), to find it
-/// by if the position no longer holds the song.
+/// One picked row of a playlist, to remove or to move: the song, the position
+/// it was seen at, and which copy of the song it was (0 for the first), to
+/// find it by if the position no longer holds the song.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RemovedRow {
+pub struct PickedRow {
     pub uri: String,
     pub position: u32,
     pub copy: u32,
+}
+
+impl PickedRow {
+    /// The rows of a playlist at `positions`, in the playlist's order.
+    pub fn all_at(rows: &[PlaylistItem], positions: &[u32]) -> Vec<Self> {
+        let mut copies = std::collections::HashMap::new();
+        (0..)
+            .zip(rows)
+            .filter_map(|(position, row)| {
+                let uri = row.playable()?.uri();
+                let next = copies.entry(uri).or_insert(0);
+                let copy = *next;
+                *next += 1;
+                positions.contains(&position).then(|| Self {
+                    uri: uri.to_string(),
+                    position,
+                    copy,
+                })
+            })
+            .collect()
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]

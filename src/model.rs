@@ -339,13 +339,13 @@ impl<T> PagedList<T> {
         self.revision = self.revision.wrapping_add(1);
     }
 
-    pub fn reorder(&mut self, from: usize, to: usize) {
-        if from < self.items.len() && to <= self.items.len() {
-            let item = self.items.remove(from);
-            let insert_at = if to > from { to - 1 } else { to };
-            self.items.insert(insert_at.min(self.items.len()), item);
+    /// [`move_together`] over the loaded rows.
+    pub fn move_together(&mut self, rows: &[usize], to: usize) -> bool {
+        let moved = move_together(&mut self.items, rows, to);
+        if moved {
             self.revision = self.revision.wrapping_add(1);
         }
+        moved
     }
 
     pub fn set_cached(&mut self, items: Vec<T>) {
@@ -367,6 +367,37 @@ impl<T> PagedList<T> {
 }
 
 type Page_<T> = crate::api::models::Page<T>;
+
+/// Brings the items at `rows` together before the one at `to`, in the order
+/// the list has them, and leaves the others in theirs. Every position counts
+/// the list as it is before the move. Whether that changed the order: a
+/// block dropped on its own edges stays, and so does everything when a
+/// position is past the end.
+pub fn move_together<T>(items: &mut Vec<T>, rows: &[usize], to: usize) -> bool {
+    let rows: std::collections::BTreeSet<usize> = rows.iter().copied().collect();
+    let (Some(&first), Some(&last)) = (rows.first(), rows.last()) else {
+        return false;
+    };
+    if last >= items.len() || to > items.len() {
+        return false;
+    }
+    let at = to - rows.range(..to).count();
+    if at == first && last - first + 1 == rows.len() {
+        return false;
+    }
+    let mut moved = Vec::with_capacity(rows.len());
+    let mut rest = Vec::with_capacity(items.len());
+    for (index, item) in std::mem::take(items).into_iter().enumerate() {
+        if rows.contains(&index) {
+            moved.push(item);
+        } else {
+            rest.push(item);
+        }
+    }
+    rest.splice(at..at, moved);
+    *items = rest;
+    true
+}
 
 /// Selected track-table rows for batch actions.
 ///
@@ -752,25 +783,24 @@ pub struct DragTrack {
     /// Full row data, so a drop can show the songs in an open playlist at
     /// once.
     pub items: Vec<PlayableItem>,
-    /// Source playlist ID and row index for moves within an editable playlist.
-    pub from: Option<(String, u32)>,
     /// The "Playing next" row it was picked up from, for moves within it.
     pub queued: Option<usize>,
-    /// The editable playlist the rows were dragged from, however many there
-    /// are. Several rows have no `from`, and dropping them back into their
-    /// own playlist must not add copies of them.
-    pub source_playlist: Option<String>,
+    /// The editable playlist the rows were dragged from, and the position
+    /// of each in it, in the order of `items`; none when the view does not
+    /// know them. Dropped back between that playlist's rows they move, and
+    /// must never add copies of themselves.
+    pub source_playlist: Option<(String, Vec<u32>)>,
 }
 
 impl DragTrack {
+    /// One song, and its row when it comes out of an editable playlist.
     pub fn song(item: &PlayableItem, from: Option<(String, u32)>) -> Self {
         Self {
             title: item.name().to_string(),
             image: item.image(64).map(str::to_string),
             items: vec![item.clone()],
-            from,
             queued: None,
-            source_playlist: None,
+            source_playlist: from.map(|(playlist, row)| (playlist, vec![row])),
         }
     }
 
@@ -1012,9 +1042,11 @@ pub enum Action {
         /// holds more than once loses only the picked copies.
         positions: Vec<u32>,
     },
+    /// Move the rows at these playlist positions together, in the order the
+    /// playlist has them, to before the row at `to`.
     MoveInPlaylist {
         playlist_id: String,
-        from: u32,
+        rows: Vec<u32>,
         to: u32,
     },
     /// Copy dragged songs into an open playlist, before the row at
@@ -1207,6 +1239,57 @@ pub enum Action {
 #[cfg(test)]
 mod paged_list_tests {
     use super::*;
+
+    /// Every pick of rows in a short list, dropped at every slot, ends as one
+    /// block where it was dropped, in the list's own order, with the other
+    /// rows in theirs. It says so only when the order changed.
+    #[test]
+    fn picked_rows_land_together_at_the_slot() {
+        for len in 0..=7_usize {
+            for mask in 0_u32..(1 << len) {
+                let picked = |row: &usize| mask & (1 << row) != 0;
+                // Picked from the bottom up: the order of the clicks is not
+                // the order they land in.
+                let rows: Vec<usize> = (0..len).rev().filter(picked).collect();
+                for to in 0..=len {
+                    let original: Vec<usize> = (0..len).collect();
+                    let mut list = original.clone();
+                    let moved = move_together(&mut list, &rows, to);
+                    let expected: Vec<usize> = (0..to)
+                        .filter(|row| !picked(row))
+                        .chain((0..len).filter(picked))
+                        .chain((to..len).filter(|row| !picked(row)))
+                        .collect();
+                    assert_eq!(list, expected, "{rows:?} dropped before {to}");
+                    assert_eq!(moved, list != original, "{rows:?} before {to}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rows_stay_when_dropped_on_their_own_edges_or_past_the_end() {
+        let mut list = vec!["a", "b", "c", "d", "e"];
+        for to in 1..=3 {
+            assert!(!move_together(&mut list, &[2, 1], to), "before {to}");
+        }
+        // "Move down" on the last row asks for a slot past the end.
+        assert!(!move_together(&mut list, &[4], 6));
+        assert!(!move_together(&mut list, &[1, 5], 0), "no such row");
+        assert_eq!(list, ["a", "b", "c", "d", "e"]);
+
+        // Moving rows nowhere leaves the list's revision alone, which keeps
+        // the selection; moving them does not.
+        let mut paged = PagedList {
+            items: list,
+            ..Default::default()
+        };
+        assert!(!paged.move_together(&[1, 2], 3));
+        assert_eq!(paged.revision, 0);
+        assert!(paged.move_together(&[1, 3], 5));
+        assert_eq!(paged.items, ["a", "c", "e", "b", "d"]);
+        assert_eq!(paged.revision, 1);
+    }
 
     fn page(items: &[&str], offset: u32, total: u32, more: bool) -> Page_<String> {
         Page_ {

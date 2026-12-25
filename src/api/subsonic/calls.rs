@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::api::models::{
-    Album, Artist, Page, Playlist, PlaylistItem, Radio, RemovedRow, SavedAlbum, SavedTrack,
+    Album, Artist, Page, PickedRow, Playlist, PlaylistItem, Radio, SavedAlbum, SavedTrack,
     SearchResults, Track, User,
 };
 
@@ -646,7 +646,7 @@ impl SubsonicClient {
     /// longer there removes nothing.
     ///
     /// Returns the playlist as it stands afterwards.
-    pub async fn remove_playlist_rows(&self, id: &str, rows: &[RemovedRow]) -> Result<Playlist> {
+    pub async fn remove_playlist_rows(&self, id: &str, rows: &[PickedRow]) -> Result<Playlist> {
         let current = self.get_playlist(id).await?;
         let songs: Vec<&str> = current.entry.iter().map(|song| song.id.as_str()).collect();
         let mut doomed: Vec<usize> = rows
@@ -670,18 +670,23 @@ impl SubsonicClient {
     /// `ApiRequest::ReorderPlaylist`. There is no reorder endpoint, so the
     /// whole playlist is rewritten in the new order — the same
     /// `playlistId`, the same name, the full ordered list of song ids. It
-    /// keeps the id and moves `changed`. The rewrite is racy against
-    /// another editor, which is a price worth paying on a server with one
-    /// user; the read immediately beforehand is what keeps it honest.
+    /// keeps the id and moves `changed`. However many rows move, that is one
+    /// read and one rewrite, so no half-moved selection is ever stored.
+    ///
+    /// The rewrite is racy against another editor, which is a price worth
+    /// paying on a server with one user; the read immediately beforehand is
+    /// what keeps it honest. A picked row is found in it as
+    /// [`remove_playlist_rows`](Self::remove_playlist_rows) finds one, and
+    /// one that is no longer there is left out of the move.
     pub async fn reorder_playlist(
         &self,
         id: &str,
-        range_start: u32,
+        rows: &[PickedRow],
         insert_before: u32,
     ) -> Result<Playlist> {
         let current = self.get_playlist(id).await?;
         let mut song_ids: Vec<String> = current.entry.iter().map(|song| song.id.clone()).collect();
-        if !reorder(&mut song_ids, range_start as usize, insert_before as usize) {
+        if !move_rows(&mut song_ids, rows, insert_before) {
             return Ok(convert::playlist(&current.playlist));
         }
         let name = current.playlist.name.clone();
@@ -997,10 +1002,6 @@ impl SubsonicClient {
     }
 }
 
-/// Moves one entry, in the coordinates `ApiRequest::ReorderPlaylist` uses:
-/// `insert_before` is the index the entry should sit *before* in the list as
-/// it was, so moving down by one is `to == from + 2`. Returns whether
-/// anything moved.
 fn insert(ids: &mut Vec<String>, added: Vec<String>, insert_before: usize) {
     let at = insert_before.min(ids.len());
     ids.splice(at..at, added);
@@ -1008,7 +1009,7 @@ fn insert(ids: &mut Vec<String>, added: Vec<String>, insert_before: usize) {
 
 /// Where a picked row sits in the playlist as it is now: at its position
 /// while that holds its song, else as the same copy of the song.
-fn row_index(songs: &[&str], row: &RemovedRow) -> Option<usize> {
+fn row_index(songs: &[&str], row: &PickedRow) -> Option<usize> {
     let song = convert::id_of(&row.uri, convert::Kind::Track)?;
     let position = row.position as usize;
     if songs.get(position) == Some(&song) {
@@ -1022,21 +1023,18 @@ fn row_index(songs: &[&str], row: &RemovedRow) -> Option<usize> {
         .map(|(index, _)| index)
 }
 
-fn reorder(ids: &mut Vec<String>, from: usize, insert_before: usize) -> bool {
-    if from >= ids.len() || insert_before > ids.len() {
-        return false;
-    }
-    let target = if insert_before > from {
-        insert_before - 1
-    } else {
-        insert_before
-    };
-    if target == from {
-        return false;
-    }
-    let moved = ids.remove(from);
-    ids.insert(target.min(ids.len()), moved);
-    true
+/// Moves the picked rows as they are found in the list, by the same rule the
+/// interface already moved its own by. `insert_before` is the row they should
+/// sit *before* in the list as it was, so moving one down by one is two past
+/// it. Returns whether anything moved.
+fn move_rows(ids: &mut Vec<String>, rows: &[PickedRow], insert_before: u32) -> bool {
+    let songs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let found: Vec<usize> = rows
+        .iter()
+        .filter_map(|row| row_index(&songs, row))
+        .collect();
+    let to = (insert_before as usize).min(ids.len());
+    crate::model::move_together(ids, &found, to)
 }
 
 /// Up to `wanted` of a playlist's songs to base its radio on, picked at
@@ -1277,7 +1275,7 @@ mod tests {
 
     #[test]
     fn a_picked_copy_is_found_at_its_position_or_as_the_same_copy() {
-        let row = |position, copy| RemovedRow {
+        let row = |position, copy| PickedRow {
             uri: "sonic:track:b".into(),
             position,
             copy,
@@ -1290,42 +1288,56 @@ mod tests {
         assert_eq!(row_index(&["a", "c"], &row(1, 0)), None);
     }
 
-    #[test]
-    fn moving_a_row_down_puts_it_after_its_neighbour() {
-        // What the "Move down" menu item sends: from 0, insert_before 2.
-        let mut list = ids(&["a", "b", "c"]);
-        assert!(reorder(&mut list, 0, 2));
-        assert_eq!(list, ids(&["b", "a", "c"]));
+    /// The rows at `positions` of a playlist of `songs`, as the interface
+    /// picks them.
+    fn picked(songs: &[&str], positions: &[u32]) -> Vec<PickedRow> {
+        let songs: Vec<Child> = songs.iter().map(|id| song(id, None)).collect();
+        PickedRow::all_at(&convert::playlist_items(&songs), positions)
     }
 
     #[test]
-    fn moving_a_row_up_puts_it_before_its_neighbour() {
-        let mut list = ids(&["a", "b", "c"]);
-        assert!(reorder(&mut list, 2, 1));
-        assert_eq!(list, ids(&["a", "c", "b"]));
+    fn a_row_moves_to_before_the_slot_it_was_dropped_at() {
+        let shown = ["a", "b", "c"];
+        for (row, to, expected) in [
+            // What the "Move down" menu item sends, then "Move up".
+            (0, 2, ["b", "a", "c"]),
+            (2, 1, ["a", "c", "b"]),
+            (0, 3, ["b", "c", "a"]),
+        ] {
+            let mut list = ids(&shown);
+            assert!(move_rows(&mut list, &picked(&shown, &[row]), to));
+            assert_eq!(list, ids(&expected), "{row} to before {to}");
+        }
+        let mut list = ids(&shown);
+        assert!(!move_rows(&mut list, &picked(&shown, &[1]), 1));
+        assert!(!move_rows(&mut list, &picked(&shown, &[1]), 2));
+        assert_eq!(list, ids(&shown), "it was there already");
     }
 
+    /// Picked copies of a repeated song move, and the other copies stay. When
+    /// the playlist has changed since it was shown they are still the copies
+    /// that move, and one that is gone moves nothing in its place.
     #[test]
-    fn a_move_to_where_it_already_is_changes_nothing() {
-        let mut list = ids(&["a", "b", "c"]);
-        assert!(!reorder(&mut list, 1, 1));
-        assert!(!reorder(&mut list, 1, 2));
-        assert_eq!(list, ids(&["a", "b", "c"]));
-    }
+    fn picked_copies_of_a_repeated_song_move_together() {
+        let shown = ["b", "a", "b", "c", "b"];
+        let rows = picked(&shown, &[2, 4]);
+        assert_eq!(rows.iter().map(|row| row.copy).collect::<Vec<_>>(), [1, 2]);
 
-    #[test]
-    fn a_move_off_the_end_is_refused_rather_than_panicking() {
-        let mut list = ids(&["a", "b"]);
-        assert!(!reorder(&mut list, 5, 0));
-        assert!(!reorder(&mut list, 0, 9));
-        assert_eq!(list, ids(&["a", "b"]));
-    }
+        let mut list = ids(&shown);
+        assert!(move_rows(&mut list, &rows, 1));
+        assert_eq!(list, ids(&["b", "b", "b", "a", "c"]));
 
-    #[test]
-    fn moving_a_row_to_the_end_is_allowed() {
-        let mut list = ids(&["a", "b", "c"]);
-        assert!(reorder(&mut list, 0, 3));
-        assert_eq!(list, ids(&["b", "c", "a"]));
+        let mut list = ids(&["x", "b", "a", "b", "c", "b"]);
+        assert!(move_rows(&mut list, &rows, 0));
+        assert_eq!(list, ids(&["b", "b", "x", "b", "a", "c"]));
+
+        let mut list = ids(&["a", "b", "c", "b"]);
+        assert!(move_rows(&mut list, &rows, 0));
+        assert_eq!(list, ids(&["b", "a", "b", "c"]));
+
+        let mut list = ids(&["a", "c"]);
+        assert!(!move_rows(&mut list, &rows, 0));
+        assert_eq!(list, ids(&["a", "c"]));
     }
 
     fn song(id: &str, starred: Option<&str>) -> Child {

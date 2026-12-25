@@ -20,6 +20,7 @@ use super::calls::AlbumListKind;
 use super::client::SubsonicClient;
 use super::convert;
 use crate::api::activity::NetActivity;
+use crate::api::models::PickedRow;
 use crate::api::subsonic::Credentials;
 use crate::model::DiscographyFilter;
 
@@ -314,7 +315,11 @@ async fn a_playlist_can_be_made_added_to_reordered_and_removed_from() {
     assert_eq!(order, uris);
 
     // Reorder rewrites the playlist. It must keep the id and the name.
-    let reordered = client.reorder_playlist(&created.id, 0, 2).await.unwrap();
+    let first = PickedRow::all_at(&items.items, &[0]);
+    let reordered = client
+        .reorder_playlist(&created.id, &first, 2)
+        .await
+        .unwrap();
     assert_eq!(reordered.id, created.id);
     assert_eq!(reordered.name, name);
     let after = client.playlist_items(&created.id, 0, 50).await.unwrap();
@@ -458,7 +463,11 @@ async fn a_long_playlist_is_written_by_form_post_not_by_url() {
     assert_eq!(items.total as usize, many.len());
 
     // And the rewrite path, which sends every id again.
-    let reordered = client.reorder_playlist(&created.id, 0, 3).await.unwrap();
+    let ends = PickedRow::all_at(&items.items, &[0, items.total - 1]);
+    let reordered = client
+        .reorder_playlist(&created.id, &ends, 3)
+        .await
+        .unwrap();
     assert_eq!(reordered.track_total() as usize, many.len());
 
     client.delete_playlist(&created.id).await.unwrap();

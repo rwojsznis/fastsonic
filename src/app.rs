@@ -6060,21 +6060,27 @@ impl App {
             }
             Action::MoveInPlaylist {
                 playlist_id,
-                from,
+                rows,
                 to,
             } => {
-                let snapshot_id = self
-                    .playlist_pages
-                    .get(&playlist_id)
-                    .and_then(|page| page.playlist.get())
-                    .and_then(|playlist| playlist.snapshot_id.clone());
-                if let Some(page) = self.playlist_pages.get_mut(&playlist_id) {
-                    page.items.reorder(from as usize, to as usize);
+                let Some(page) = self.playlist_pages.get_mut(&playlist_id) else {
+                    return;
+                };
+                let picked = crate::api::models::PickedRow::all_at(&page.items.items, &rows);
+                let rows: Vec<usize> = rows.iter().map(|row| *row as usize).collect();
+                // Dropped where they already are, they are left alone, and
+                // so is the server.
+                if !page.items.move_together(&rows, to as usize) {
+                    return;
                 }
+                let snapshot_id = page
+                    .playlist
+                    .get()
+                    .and_then(|playlist| playlist.snapshot_id.clone());
                 self.playlist_busy = true;
                 self.send_playlist_write(ApiRequest::ReorderPlaylist {
                     playlist_id,
-                    range_start: from,
+                    rows: picked,
                     insert_before: to,
                     snapshot_id,
                 });
@@ -6988,7 +6994,7 @@ impl App {
         playlist_id: &str,
         uris: &[String],
         positions: &[u32],
-    ) -> Option<Vec<crate::api::models::RemovedRow>> {
+    ) -> Option<Vec<crate::api::models::PickedRow>> {
         let rows = &self.playlist_pages.get(playlist_id)?.items.items;
         if positions.is_empty() || positions.len() != uris.len() {
             return None;
@@ -7006,7 +7012,7 @@ impl App {
             .zip(positions)
             .map(|(uri, &position)| {
                 let row = rows.get(position as usize)?;
-                holds(row, uri).then(|| crate::api::models::RemovedRow {
+                holds(row, uri).then(|| crate::api::models::PickedRow {
                     uri: uri.clone(),
                     position,
                     copy: rows[..position as usize]
@@ -10644,7 +10650,7 @@ mod tests {
         app: &mut App,
         uris: &[&str],
         positions: Vec<u32>,
-    ) -> Vec<crate::api::models::RemovedRow> {
+    ) -> Vec<crate::api::models::PickedRow> {
         app.apply(
             Action::RemoveFromPlaylist {
                 playlist_id: "pl".into(),
@@ -10680,7 +10686,7 @@ mod tests {
         assert_eq!(pl_rows(&app), [twice, keep]);
         assert_eq!(
             rows,
-            [crate::api::models::RemovedRow {
+            [crate::api::models::PickedRow {
                 uri: twice.into(),
                 position: 2,
                 copy: 1,
@@ -14235,11 +14241,11 @@ mod tests {
                 .filter_map(|row| row.playable().map(|item| item.uri().to_string()))
                 .collect()
         };
-        for (from, to) in [(0, 3), (0, 2)] {
+        for (rows, to) in [(vec![0], 3), (vec![0, 2], 2)] {
             app.apply(
                 Action::MoveInPlaylist {
                     playlist_id: "p".into(),
-                    from,
+                    rows,
                     to,
                 },
                 &ctx,

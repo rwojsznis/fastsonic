@@ -906,9 +906,9 @@ pub fn table(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
     let list_top = ui.cursor().top();
     let move_slot = move_playlist.as_ref().and_then(|playlist_id| {
         let held = egui::DragAndDrop::payload::<DragTrack>(ui.ctx())?;
-        // Several rows from this playlist have no single source index to
+        // Rows of this playlist that came without their positions cannot
         // move, and inserting them would add copies, so refuse the drop.
-        if held.from.is_none() && held.source_playlist.as_ref() == Some(playlist_id) {
+        if own_rows(&held, playlist_id).is_some_and(<[u32]>::is_empty) {
             return None;
         }
         let pos = ui
@@ -1024,27 +1024,22 @@ pub fn table(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
             && let Some(track) = egui::DragAndDrop::take_payload::<DragTrack>(ui.ctx())
             && let Some(playlist_id) = move_playlist
         {
+            // The slot is an insert-before position, exactly what the
+            // actions' handlers send.
             let to = slot as u32;
-            match &track.from {
-                // A row of this playlist moves. The slot is an
-                // insert-before position, exactly what the action's handler
-                // sends; a row dropped back on its own edges moves nothing.
-                Some((origin, from)) if *origin == playlist_id => {
-                    if to != *from && to != from.saturating_add(1) {
-                        app.actions.push(Action::MoveInPlaylist {
-                            playlist_id,
-                            from: *from,
-                            to,
-                        });
-                    }
-                }
+            app.actions.push(match own_rows(&track, &playlist_id) {
+                Some(rows) => Action::MoveInPlaylist {
+                    rows: rows.to_vec(),
+                    playlist_id,
+                    to,
+                },
                 // Anything else is a copy, and the source keeps its song.
-                _ => app.actions.push(Action::InsertInPlaylist {
+                None => Action::InsertInPlaylist {
                     playlist_id,
                     position: to,
                     items: track.items.clone(),
-                }),
-            }
+                },
+            });
         }
     }
     if table.loading {
@@ -1084,6 +1079,15 @@ pub fn table(app: &mut App, ui: &mut egui::Ui, table: Table<'_>) {
             table.can_load_more && !table.loading,
         );
     }
+}
+
+/// The positions of the held rows in `playlist_id`, when it is the playlist
+/// they were dragged out of: a drop between its rows moves them. Empty when
+/// they came without them, and `None` for songs from anywhere else.
+fn own_rows<'a>(held: &'a DragTrack, playlist_id: &str) -> Option<&'a [u32]> {
+    let (source, rows) = held.source_playlist.as_ref()?;
+    let known = rows.len() == held.items.len();
+    (source == playlist_id).then_some(if known { rows } else { &[] })
 }
 
 /// The playlist positions of the picked songs, in the order `picked_songs`

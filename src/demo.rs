@@ -7681,7 +7681,10 @@ mod tests {
         });
         let payload = payload.expect("dragging the player bar's song should carry it");
         assert_eq!(payload.uris(), vec![playing]);
-        assert_eq!(payload.from, None, "this is an add, not a playlist move");
+        assert_eq!(
+            payload.source_playlist, None,
+            "this is an add, not a playlist move"
+        );
         app.backend.shutdown();
     }
 
@@ -8229,12 +8232,12 @@ mod tests {
             total.map(|total| total + 1)
         );
 
-        // Several of the playlist's own songs dropped back between its
-        // rows have no one row to move, and must not come back as copies.
+        // The playlist's own songs whose rows are not known cannot move
+        // when dropped back, and must not come back as copies.
         app.playlist_busy = false;
         let mut own = DragTrack::song(&song(&expected[0], "First"), None);
         own.items.push(song(&expected[1], "Second"));
-        own.source_playlist = Some("pl1".into());
+        own.source_playlist = Some(("pl1".into(), Vec::new()));
         drop_at(&ctx, &mut app, landed, own);
         assert!(
             !app.playlist_busy,
@@ -8262,7 +8265,7 @@ mod tests {
 
     /// Picking rows with Cmd/Ctrl-click and dragging one of them carries
     /// the whole selection in the order shown, however it was picked, and
-    /// a selection is copied rather than moved.
+    /// each song's place in the playlist it leaves.
     #[test]
     fn dragging_a_picked_row_carries_every_picked_song_in_table_order() {
         use egui::accesskit::Role;
@@ -8339,13 +8342,176 @@ mod tests {
             .map(|item| format!("Play {}, {}", item.name(), item.subtitle()))
             .collect();
         assert_eq!(names, [rows[0].0.clone(), rows[2].0.clone()]);
-        assert_eq!(payload.from, None, "a selection is copied, not moved");
         assert_eq!(
-            payload.source_playlist.as_deref(),
-            Some("pl1"),
-            "the selection remembers the playlist it left"
+            payload.source_playlist,
+            Some(("pl1".into(), vec![0, 2])),
+            "the selection remembers its rows in the playlist it left"
         );
         egui::DragAndDrop::clear_payload(&ctx);
+        app.backend.shutdown();
+    }
+
+    /// Rows picked with Cmd/Ctrl-click and dragged together move within
+    /// their own playlist to where they are dropped, in playlist order and
+    /// at once. The server hears of one move, naming the very copies that
+    /// were picked, and the selection lets go of rows that now hold other
+    /// songs.
+    #[test]
+    fn dragging_picked_rows_within_a_playlist_moves_them_together() {
+        use crate::api::models::PickedRow;
+        use crate::backend::ApiRequest;
+        use egui::accesskit::Role;
+        let (ctx, mut app) = accessible_app("picked-move");
+        let page = Page::Playlist("pl1".into());
+        app.open(page.clone());
+        // The song at 1 is in the playlist again at 5.
+        let rows = &mut app.playlist_pages.get_mut("pl1").unwrap().items.items;
+        rows[5] = rows[1].clone();
+        let order = |app: &App| -> Vec<String> {
+            app.playlist_pages["pl1"]
+                .items
+                .items
+                .iter()
+                .filter_map(|item| item.playable().map(|playable| playable.uri().to_string()))
+                .collect()
+        };
+        let original = order(&app);
+        // Tall enough to draw every row the test touches.
+        let draw = |app: &mut App, modifiers, mut events: Vec<egui::Event>| {
+            events.insert(0, egui::Event::ModifiersChanged(modifiers));
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 1600.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.frame_ui(ui),
+            );
+            output.textures_delta.clear();
+            output.platform_output.accesskit_update.unwrap()
+        };
+        let none = egui::Modifiers::NONE;
+        draw(&mut app, none, vec![]);
+        let tree = draw(&mut app, none, vec![]);
+        let mut shown: Vec<egui::Rect> = tree
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == Role::Button)
+            .filter(|(_, node)| {
+                node.label()
+                    .is_some_and(|label| label.starts_with("Play ") && label.contains(','))
+            })
+            .filter_map(|(_, node)| node.bounds())
+            .filter(|bounds| bounds.width() > 400.0)
+            .map(|bounds| {
+                egui::Rect::from_min_max(
+                    egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
+                    egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
+                )
+            })
+            .collect();
+        shown.sort_by(|a, b| a.top().total_cmp(&b.top()));
+        assert!(shown.len() > 6, "only {} rows are drawn", shown.len());
+        let at = |row: usize| shown[row].left_top() + egui::vec2(200.0, 10.0);
+        let press = |pos, pressed, modifiers| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        let command = egui::Modifiers::COMMAND;
+        for row in [5, 3] {
+            draw(
+                &mut app,
+                command,
+                vec![
+                    egui::Event::PointerMoved(at(row)),
+                    press(at(row), true, command),
+                    press(at(row), false, command),
+                ],
+            );
+        }
+        assert_eq!(app.picked_rows(&page), Some(&[3, 5].into()));
+        app.backend.asked_api();
+
+        let drag = |app: &mut App, from: usize, to: egui::Pos2| {
+            let start = at(from);
+            draw(
+                app,
+                none,
+                vec![
+                    egui::Event::PointerMoved(start),
+                    press(start, true, egui::Modifiers::NONE),
+                ],
+            );
+            draw(
+                app,
+                none,
+                vec![egui::Event::PointerMoved(start + egui::vec2(20.0, 0.0))],
+            );
+            assert!(egui::DragAndDrop::has_payload_of_type::<DragTrack>(&ctx));
+            draw(app, none, vec![egui::Event::PointerMoved(to)]);
+            draw(app, none, vec![press(to, false, egui::Modifiers::NONE)]);
+        };
+        // Onto the line above row 2.
+        drag(&mut app, 5, shown[2].left_top() + egui::vec2(200.0, 2.0));
+        let mut expected = original.clone();
+        let (last, first) = (expected.remove(5), expected.remove(3));
+        expected.splice(2..2, [first, last]);
+        assert_eq!(order(&app), expected);
+        let requests = app.backend.asked_api();
+        let [
+            ApiRequest::ReorderPlaylist {
+                playlist_id,
+                rows,
+                insert_before: 2,
+                ..
+            },
+        ] = requests.as_slice()
+        else {
+            panic!("one move, not {requests:?}");
+        };
+        assert_eq!(playlist_id, "pl1");
+        assert_eq!(
+            *rows,
+            [
+                PickedRow {
+                    uri: original[3].clone(),
+                    position: 3,
+                    copy: 0,
+                },
+                PickedRow {
+                    uri: original[1].clone(),
+                    position: 5,
+                    copy: 1,
+                },
+            ]
+        );
+        draw(&mut app, none, vec![]);
+        assert_eq!(app.picked_rows(&page), None, "the selection clears");
+
+        // Dropped back on its own edges, a block of rows moves nothing, asks
+        // for nothing and stays picked.
+        for row in [2, 3] {
+            draw(
+                &mut app,
+                command,
+                vec![
+                    egui::Event::PointerMoved(at(row)),
+                    press(at(row), true, command),
+                    press(at(row), false, command),
+                ],
+            );
+        }
+        app.backend.asked_api();
+        drag(&mut app, 2, shown[4].left_top() + egui::vec2(200.0, 2.0));
+        assert_eq!(order(&app), expected);
+        assert!(app.backend.asked_api().is_empty());
+        draw(&mut app, none, vec![]);
+        assert_eq!(app.picked_rows(&page), Some(&[2, 3].into()));
         app.backend.shutdown();
     }
 
