@@ -4549,6 +4549,71 @@ mod tests {
         app.backend.shutdown();
     }
 
+    /// How long the last of a few frames of a window of `size` asks to wait
+    /// for the next one. The first ones settle start-up work that asks for
+    /// frames of its own, and each is a second on from the last, so an
+    /// easing is over by then.
+    fn settled_delay(ctx: &egui::Context, app: &mut App, size: egui::Vec2) -> std::time::Duration {
+        let mut delay = std::time::Duration::MAX;
+        for _ in 0..4 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                time: Some(ctx.input(|input| input.time) + 1.0),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.frame_ui(ui));
+            output.textures_delta.clear();
+            delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        }
+        delay
+    }
+
+    /// A notice too long for the mini player's marquee moves through it
+    /// with no song loaded, as a song's name does, until the notice leaves.
+    #[cfg(feature = "demo")]
+    #[test]
+    fn a_long_notice_moves_through_the_mini_players_marquee() {
+        let (ctx, mut app) = accessible_app("winamp-notice");
+        app.backend.set_offline(true);
+        apply_flags(&mut app, None, Some("winamp"));
+        app.local.track = None;
+        app.resume_track = None;
+        assert!(app.now_playing().is_none());
+        let size = crate::ui::winamp::initial_size(&app.settings, &app.winamp.skin);
+        app.toast("Downloading MilkDrop preset packs, which takes a while");
+        let moving = settled_delay(&ctx, &mut app, size);
+        assert!(
+            moving <= std::time::Duration::from_millis(250),
+            "the marquee moves a character every 220 ms, not when the notice \
+             leaves: asked for {moving:?}"
+        );
+        app.backend.shutdown();
+    }
+
+    /// Between its fades a toast leaves the window asleep, and while it
+    /// fades it draws at the visualizers' frame rate.
+    #[test]
+    fn a_toast_draws_frames_only_while_it_fades() {
+        use std::time::{Duration, Instant};
+        let (ctx, mut app) = unpopulated_app("toast-frames");
+        app.backend.set_offline(true);
+        app.auth = AuthStatus::SignedOut;
+        let mut delay_at = |age: f32| {
+            app.toasts.clear();
+            app.toast("Added to queue");
+            app.toasts[0].created = Instant::now() - Duration::from_secs_f32(age);
+            settled_delay(&ctx, &mut app, egui::vec2(1280.0, 800.0))
+        };
+        let held = delay_at(1.0);
+        assert!(held > Duration::from_secs(1), "between its fades: {held:?}");
+        let fading = delay_at(2.9);
+        assert!(
+            fading <= Duration::from_millis(20),
+            "fading at 60 frames a second: {fading:?}"
+        );
+        app.backend.shutdown();
+    }
+
     #[cfg(feature = "demo")]
     #[test]
     fn clicking_the_collapsed_visualizer_cycles_without_unshading_or_seeking() {

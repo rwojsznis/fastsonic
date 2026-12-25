@@ -58,7 +58,8 @@ const STARTS_WINDOWED: bool =
 /// matching what librespot does during playback.
 const RESTART_BEFORE_PREVIOUS: u32 = 3_000;
 
-const TOAST_LIFETIME: Duration = Duration::from_millis(3200);
+/// How long a toast stays on screen, its fades included.
+pub(crate) const TOAST_LIFETIME: Duration = Duration::from_millis(3200);
 /// Identical errors arriving closer than this are one event, not several:
 /// a queued click can ask again before the last answer lands.
 const TOAST_DEDUPE: Duration = Duration::from_secs(3);
@@ -7422,6 +7423,10 @@ impl App {
         }
         let ctx = ui.ctx().clone();
         let ctx = &ctx;
+        // Taken before the toasts are drawn, so the ages their next frame is
+        // planned from are never later than the ones they were drawn at: a
+        // slow frame cannot leave a fade unfinished until the next one.
+        let drawn_from = Instant::now();
         self.refresh_frame_now();
         self.apply_theme(ctx);
         let autoscroll_on = crate::autoscroll::enabled(self.settings.middle_click_autoscroll);
@@ -7497,8 +7502,18 @@ impl App {
         #[cfg(windows)]
         self.refit_undersized_window(ctx);
 
-        if !self.toasts.is_empty() {
-            ctx.request_repaint_after(Duration::from_millis(120));
+        let ages = self.toasts.iter().map(|toast| {
+            drawn_from
+                .saturating_duration_since(toast.created)
+                .as_secs_f32()
+        });
+        // The mini player shows the latest toast as plain text, unfaded.
+        // A fade's frames come at the visualizers' frame rate, and none
+        // while nobody can see the window.
+        match crate::ui::toast_wake(ages, self.settings.winamp_window) {
+            Some(Duration::ZERO) => theme::visualiser_frame(ctx, self.visualiser_fps()),
+            Some(wait) => theme::repaint_after(ctx, wait),
+            None => {}
         }
         self.frame_now = None;
     }
