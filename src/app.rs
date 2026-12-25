@@ -425,7 +425,8 @@ pub struct App {
     /// When to take a confirming look at remote playback after a command.
     pub seek_preview: Option<f32>,
     pub volume_preview: Option<f32>,
-    /// Window geometry to restore on next attach, from the session file.
+    /// Window geometry to restore on the next main window, from the session
+    /// file.
     session_window_size: Option<[f32; 2]>,
     /// The mode to return the window to when the app closed in
     /// fullscreen lyrics.
@@ -884,6 +885,33 @@ impl App {
         self.control_now_playing = Some(guard.now_playing_slot());
     }
 
+    /// Settles the mode the main window opens in, on what eframe is about to
+    /// make it from. The mini player's window has no mode to settle.
+    ///
+    /// eframe restores the full screen fullscreen lyrics left behind when the
+    /// app closed in them, without the lyrics. The mode they came from is
+    /// known. Otherwise, away from macOS's full-screen button, it was an
+    /// ordinary window: on Windows only fullscreen lyrics make the main
+    /// window full screen, and on Linux a compositor's would come back with
+    /// no title bar and nothing in the app to leave it.
+    ///
+    /// Settled before the window exists, because macOS drops a request to
+    /// leave full screen that comes while the window is still entering it.
+    pub fn opening_mode(&mut self) -> Option<eframe::WindowBuilderHook> {
+        // Fullscreen lyrics still on, in a window back from the tray, keep it.
+        if self.settings.winamp_window || self.lyrics_fullscreen.is_some() {
+            return None;
+        }
+        let lyrics_left = self.session_lyrics_fullscreen_from.take();
+        Some(Box::new(move |window| match lyrics_left {
+            _ if window.fullscreen != Some(true) => window,
+            Some(mode) => window
+                .with_fullscreen(mode.fullscreen)
+                .with_maximized(mode.maximized),
+            None => window.with_fullscreen(!STARTS_WINDOWED),
+        }))
+    }
+
     /// Per-window setup: fonts, icons, loaders, theme. Called every time a
     /// window is (re)created around this long-lived application state.
     pub fn attach(&mut self, ctx: &egui::Context) {
@@ -933,13 +961,6 @@ impl App {
         if hidden_start {
             self.actions.push(Action::HideWindow);
         }
-        // eframe restores the full screen fullscreen lyrics left behind when
-        // the app closed in them, without the lyrics. The mode they came
-        // from is known. Otherwise, away from macOS's full-screen button, it
-        // was an ordinary window: on Windows only fullscreen lyrics make the
-        // main window full screen, and on Linux a compositor's would come
-        // back with no title bar and nothing in the app to leave it.
-        let lyrics_left = self.session_lyrics_fullscreen_from.take();
         if self.settings.winamp_window {
             // The mini player sizes itself; the big window's geometry
             // waits here for its return. eframe may have restored the big
@@ -961,24 +982,26 @@ impl App {
             }
             return;
         }
-        let restored_full_screen = ctx.input(|input| input.viewport().fullscreen.unwrap_or(false));
-        let lyrics_left = lyrics_left.or_else(|| {
-            (STARTS_WINDOWED && restored_full_screen).then(crate::settings::WindowMode::default)
-        });
-        if let Some(mode) = lyrics_left
-            && restored_full_screen
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(mode.fullscreen));
-            if mode.maximized {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
-            }
+        // A wheel notch scrolls as far as it does in Chrome: egui's 40
+        // points a line is a third of that on Linux, and Windows follows the
+        // system's lines a notch; a trackpad that reports points is
+        // unaffected (#32).
+        let step = crate::window::wheel_step();
+        ctx.options_mut(|options| options.input_options.line_scroll_speed = step);
+    }
+
+    /// Gives the main window the size and place the session remembers, on
+    /// its first pass, after the check that a monitor shows where eframe put
+    /// it. A window closed in fullscreen lyrics starts from the corner of
+    /// the screen it filled, which that check may move it out of.
+    pub fn restore_geometry(&mut self, ctx: &egui::Context) {
+        if self.settings.winamp_window {
+            return;
         }
         // The session's geometry describes an ordinary window; applying it to
-        // one eframe restored maximized or full screen would restore it down.
-        let filling_the_screen = match lyrics_left {
-            Some(mode) if restored_full_screen => mode.fullscreen || mode.maximized,
-            _ => ctx.input(|input| crate::window::fills_the_screen(input.viewport())),
-        };
+        // one that opened maximized or full screen would restore it down.
+        let filling_the_screen =
+            ctx.input(|input| crate::window::fills_the_screen(input.viewport()));
         if let Some(size) = self.session_window_size.take()
             && !filling_the_screen
             && let Some([width, height]) = crate::window::usable_size(size)
@@ -994,12 +1017,6 @@ impl App {
                 pos[0], pos[1],
             )));
         }
-        // A wheel notch scrolls as far as it does in Chrome: egui's 40
-        // points a line is a third of that on Linux, and Windows follows the
-        // system's lines a notch; a trackpad that reports points is
-        // unaffected (#32).
-        let step = crate::window::wheel_step();
-        ctx.options_mut(|options| options.input_options.line_scroll_speed = step);
     }
 
     /// The textures of the skin and its pane belong to the last window.
@@ -13261,18 +13278,57 @@ mod tests {
         ] {
             let mut app = headless_app();
             app.session_window_size = Some(saved);
-            let ctx = egui::Context::default();
-            let mut output = ctx.run_ui(egui::RawInput::default(), |_ui| app.attach(&ctx));
-            output.textures_delta.clear();
-            let resized = output.viewport_output[&egui::ViewportId::ROOT]
-                .commands
-                .contains(&egui::ViewportCommand::InnerSize(egui::vec2(
-                    saved[0], saved[1],
-                )));
+            let (_, commands) = open_main_window(&mut app, ORDINARY);
+            let resized = commands.contains(&egui::ViewportCommand::InnerSize(egui::vec2(
+                saved[0], saved[1],
+            )));
             assert_eq!(resized, restored, "{saved:?}");
             app.backend.shutdown();
         }
     }
+
+    use crate::settings::WindowMode;
+
+    /// Opens a main window as eframe does from the mode it `restored`, and
+    /// returns the mode it opens in and what its first pass asks of it.
+    fn open_main_window(
+        app: &mut App,
+        restored: WindowMode,
+    ) -> (WindowMode, Vec<egui::ViewportCommand>) {
+        let mut window = egui::ViewportBuilder::default()
+            .with_fullscreen(restored.fullscreen)
+            .with_maximized(restored.maximized);
+        if let Some(settle) = app.opening_mode() {
+            window = settle(window);
+        }
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        let mut input = egui::RawInput::default();
+        let info = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+        info.fullscreen = window.fullscreen;
+        info.maximized = window.maximized;
+        let mut output = ctx.run_ui(input, |ui| app.restore_geometry(ui.ctx()));
+        output.textures_delta.clear();
+        let opened = WindowMode {
+            fullscreen: window.fullscreen == Some(true),
+            maximized: window.maximized == Some(true),
+        };
+        let first_pass = output.viewport_output.remove(&egui::ViewportId::ROOT);
+        (opened, first_pass.expect("the root viewport").commands)
+    }
+
+    const ORDINARY: WindowMode = WindowMode {
+        fullscreen: false,
+        maximized: false,
+    };
+    const MAXIMIZED: WindowMode = WindowMode {
+        fullscreen: false,
+        maximized: true,
+    };
+    const FULL_SCREEN: WindowMode = WindowMode {
+        fullscreen: true,
+        maximized: false,
+    };
 
     /// A window left maximized or full screen comes back that way, instead of
     /// being restored down by the session's size and position.
@@ -13281,41 +13337,23 @@ mod tests {
         // Away from macOS a restored full screen with no fullscreen lyrics
         // behind it is left instead; see
         // a_window_closed_in_fullscreen_lyrics_returns_to_its_previous_mode.
-        let cases: &[(&str, Option<bool>, Option<bool>)] = if STARTS_WINDOWED {
-            &[("maximized", Some(true), None)]
+        let cases: &[WindowMode] = if STARTS_WINDOWED {
+            &[MAXIMIZED]
         } else {
-            &[
-                ("maximized", Some(true), None),
-                ("full screen", None, Some(true)),
-            ]
+            &[MAXIMIZED, FULL_SCREEN]
         };
-        for &(name, maximized, fullscreen) in cases {
+        for &restored in cases {
             let mut app = headless_app();
             app.session_window_size = Some([1024.0, 768.0]);
             app.session_window_pos = Some([100.0, 150.0]);
-
-            let ctx = egui::Context::default();
-            let mut raw_input = egui::RawInput::default();
-            let viewport = raw_input
-                .viewports
-                .entry(egui::ViewportId::ROOT)
-                .or_default();
-            viewport.maximized = maximized;
-            viewport.fullscreen = fullscreen;
-
-            let mut output = ctx.run_ui(raw_input, |_ui| app.attach(&ctx));
-            output.textures_delta.clear();
-            let commands = &output
-                .viewport_output
-                .get(&egui::ViewportId::ROOT)
-                .expect("the root viewport")
-                .commands;
+            let (opened, commands) = open_main_window(&mut app, restored);
+            assert_eq!(opened, restored);
             assert!(
                 !commands.iter().any(|command| matches!(
                     command,
                     egui::ViewportCommand::InnerSize(_) | egui::ViewportCommand::OuterPosition(_)
                 )),
-                "a {name} window is neither resized nor moved: {commands:?}"
+                "{restored:?} is neither resized nor moved: {commands:?}"
             );
             app.backend.shutdown();
         }
@@ -13323,69 +13361,60 @@ mod tests {
 
     /// Closing the app in fullscreen lyrics leaves eframe to restore the
     /// window full screen without them, and on Windows nothing else could
-    /// leave it. The next start returns it to the mode the lyrics came from.
+    /// leave it. The next start opens it in the mode the lyrics came from.
     #[test]
     fn a_window_closed_in_fullscreen_lyrics_returns_to_its_previous_mode() {
-        use crate::settings::WindowMode;
-        use egui::ViewportCommand::{Fullscreen, InnerSize, Maximized};
-        let ordinary = WindowMode::default();
-        let maximized = WindowMode {
-            maximized: true,
-            ..WindowMode::default()
-        };
-        let full_screen = WindowMode {
-            fullscreen: true,
-            ..WindowMode::default()
-        };
-        for (left, expected, resized) in [
-            (Some(ordinary), vec![Fullscreen(false)], true),
-            (
-                Some(maximized),
-                vec![Fullscreen(false), Maximized(true)],
-                false,
-            ),
-            (Some(full_screen), vec![Fullscreen(true)], false),
+        for (left, expected) in [
+            (Some(ORDINARY), ORDINARY),
+            (Some(MAXIMIZED), MAXIMIZED),
+            (Some(FULL_SCREEN), FULL_SCREEN),
             // Nothing remembered: only macOS keeps the restored state.
             (
                 None,
                 if STARTS_WINDOWED {
-                    vec![Fullscreen(false)]
+                    ORDINARY
                 } else {
-                    vec![]
+                    FULL_SCREEN
                 },
-                STARTS_WINDOWED,
             ),
         ] {
             let mut app = headless_app();
             app.session_window_size = Some([1024.0, 768.0]);
             app.session_lyrics_fullscreen_from = left;
-
-            let ctx = egui::Context::default();
-            let mut raw_input = egui::RawInput::default();
-            raw_input
-                .viewports
-                .entry(egui::ViewportId::ROOT)
-                .or_default()
-                .fullscreen = Some(true);
-            let mut output = ctx.run_ui(raw_input, |_ui| app.attach(&ctx));
-            output.textures_delta.clear();
-            let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
-            let modes: Vec<_> = commands
-                .iter()
-                .filter(|command| matches!(command, Fullscreen(_) | Maximized(_)))
-                .cloned()
-                .collect();
-            assert_eq!(modes, expected, "{left:?}");
+            let (opened, commands) = open_main_window(&mut app, FULL_SCREEN);
+            assert_eq!(opened, expected, "{left:?}");
             assert_eq!(
                 commands
                     .iter()
-                    .any(|command| matches!(command, InnerSize(_))),
-                resized,
+                    .any(|command| matches!(command, egui::ViewportCommand::InnerSize(_))),
+                expected == ORDINARY,
                 "{left:?}: an ordinary window takes the session's size back"
             );
             assert_eq!(app.session_lyrics_fullscreen_from, None);
             app.backend.shutdown();
         }
+    }
+
+    /// Fullscreen lyrics still on in a window back from the tray keep the
+    /// full screen eframe restores for them. A window eframe restores in any
+    /// other mode is not touched, and the mini player leaves the mode for
+    /// the main window that comes after it.
+    #[test]
+    fn only_a_main_window_without_its_lyrics_leaves_full_screen() {
+        let mut app = headless_app();
+        app.lyrics_fullscreen = Some(false);
+        assert_eq!(open_main_window(&mut app, FULL_SCREEN).0, FULL_SCREEN);
+        app.lyrics_fullscreen = None;
+
+        app.session_lyrics_fullscreen_from = Some(MAXIMIZED);
+        assert_eq!(open_main_window(&mut app, ORDINARY).0, ORDINARY);
+
+        app.session_lyrics_fullscreen_from = Some(MAXIMIZED);
+        app.settings.winamp_window = true;
+        assert!(app.opening_mode().is_none());
+        app.settings.winamp_window = false;
+        assert_eq!(open_main_window(&mut app, FULL_SCREEN).0, MAXIMIZED);
+        app.backend.shutdown();
     }
 
     /// The session remembers fullscreen lyrics and the mode they left, and a
@@ -15635,27 +15664,17 @@ mod tests {
         assert_eq!(app.session_window_size, Some([1024.0, 768.0]));
         assert_eq!(app.session_window_pos, Some([100.0, 150.0]));
 
-        // Attaching the new main window restores the saved geometry via viewport commands
-        let main_ctx = egui::Context::default();
-        let mut output = main_ctx.run_ui(Default::default(), |_ui| {
-            app.attach(&main_ctx);
-        });
-        output.textures_delta.clear();
-
-        let commands = &output
-            .viewport_output
-            .get(&egui::ViewportId::ROOT)
-            .expect("the root viewport")
-            .commands;
+        // The new main window takes the saved geometry back on its first pass
+        let (_, commands) = open_main_window(&mut app, ORDINARY);
         assert!(
             commands.contains(&egui::ViewportCommand::InnerSize(egui::vec2(1024.0, 768.0))),
-            "attach restored the main window size: {commands:?}"
+            "the main window size came back: {commands:?}"
         );
         assert!(
             commands.contains(&egui::ViewportCommand::OuterPosition(egui::pos2(
                 100.0, 150.0
             ))),
-            "attach restored the main window position: {commands:?}"
+            "the main window position came back: {commands:?}"
         );
     }
 

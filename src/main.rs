@@ -539,6 +539,14 @@ fn main() -> eframe::Result<()> {
         #[cfg(not(feature = "demo"))]
         let options = native_options(false, mini, None);
         let options = keep_window_in(options, window_file.clone());
+        let options = {
+            let mut guard = slot.lock().unwrap_or_else(|p| p.into_inner());
+            let app = guard.as_mut().expect("application state present");
+            eframe::NativeOptions {
+                window_builder: app.opening_mode(),
+                ..options
+            }
+        };
         #[cfg(target_os = "macos")]
         let options = {
             let guard = slot.lock().unwrap_or_else(|p| p.into_inner());
@@ -1245,7 +1253,7 @@ fn native_options(
 /// The eframe adapter around the long-lived [`app::App`]: delegates frames
 /// and, when the window goes away, hands the state back for the next window.
 /// A window is checked on its first pass, where eframe placed it, and on
-/// the second, after the saved position `App::attach` asked for, which
+/// the second, after the saved position the first pass asked for, which
 /// either can leave on a monitor unplugged since.
 const OFFSCREEN_RECOVERY_PASSES: u8 = 2;
 
@@ -1441,6 +1449,9 @@ impl Shell {
             self.recovery_passes -= 1;
             fastsonic::window::recover_offscreen(ctx, frame);
             if self.recovery_passes > 0 {
+                if let Some(app) = self.app.as_mut() {
+                    app.restore_geometry(ctx);
+                }
                 ctx.request_repaint();
             }
         }
@@ -2012,6 +2023,63 @@ mod native_window_tests {
             let hook = options.event_loop_builder.expect("a hook for the loop");
             hook(&mut builder);
         }
+    }
+
+    /// The main window's first pass asks for the size the session remembers;
+    /// later passes leave the window as the user has it.
+    #[test]
+    fn a_main_windows_first_pass_restores_the_sessions_size() {
+        let root =
+            std::env::temp_dir().join(format!("fastsonic-first-pass-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dirs = paths::AppDirs::inside(&root);
+        settings::SessionState {
+            window_size: Some([1024.0, 768.0]),
+            ..Default::default()
+        }
+        .save(&dirs.session_file());
+        let settings = settings::Settings {
+            check_for_updates: false,
+            ..Default::default()
+        };
+        let options = app::AppOptions {
+            media_controls: false,
+            tray: false,
+        };
+        let mut app = app::App::new(&backend::Waker::default(), dirs, settings, options);
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        let mut shell = Shell {
+            app: Some(app),
+            slot: std::sync::Arc::default(),
+            persist_memory: false,
+            recovery_passes: OFFSCREEN_RECOVERY_PASSES,
+            screen_asked: None,
+            #[cfg(windows)]
+            thumbbar: fastsonic::thumbbar::ThumbBar::new(),
+            #[cfg(feature = "demo")]
+            shot: None,
+            stalls: StallWatch::default(),
+        };
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut sizes_asked_for = || -> Vec<egui::Vec2> {
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                shell.run_logic(ui.ctx(), &mut frame);
+            });
+            output.textures_delta.clear();
+            output.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .iter()
+                .filter_map(|command| match command {
+                    egui::ViewportCommand::InnerSize(size) => Some(*size),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(sizes_asked_for(), [egui::vec2(1024.0, 768.0)]);
+        assert!(sizes_asked_for().is_empty());
+        drop(shell);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
