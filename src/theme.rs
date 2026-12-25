@@ -6,6 +6,9 @@
 
 pub mod custom;
 
+use egui::load::{
+    ImagePoll, LoadError, SizeHint, SizedTexture, TextureLoadResult, TextureLoader, TexturePoll,
+};
 use egui::{Color32, CornerRadius, Response, Sense, Stroke, Vec2};
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -195,6 +198,7 @@ pub fn install(ctx: &egui::Context) {
     install_fonts(ctx);
     register_icons(ctx);
     egui_extras::install_image_loaders(ctx);
+    ctx.add_texture_loader(std::sync::Arc::new(IconTextures::default()));
 }
 
 /// Applies the palette to egui's own widgets so dialogs, menus, and text
@@ -661,6 +665,72 @@ fn register_icons(ctx: &egui::Context) {
         LOGO_URI,
         include_bytes!("../packaging/icons/fastsonic.svg").as_slice(),
     );
+}
+
+/// The most icon textures [`IconTextures`] keeps. Every icon at every size
+/// it is drawn at comes to far fewer, until the zoom changes them all.
+const ICON_TEXTURES: usize = 512;
+
+/// Keeps the texture of each size an icon has been drawn at. egui drops
+/// one after a pass that does not draw it when the icon has another size,
+/// so an icon that shows a second size under the pointer, or shrinks while
+/// it is pressed, was drawn from its SVG and uploaded again every time.
+#[derive(Default)]
+struct IconTextures {
+    kept: egui::mutex::Mutex<std::collections::HashMap<IconTexture, (Vec2, egui::TextureHandle)>>,
+}
+
+/// An icon by its URI, at a size, with its texture's options.
+type IconTexture = (String, SizeHint, egui::TextureOptions);
+
+impl TextureLoader for IconTextures {
+    fn id(&self) -> &str {
+        egui::generate_loader_id!(IconTextures)
+    }
+
+    fn load(
+        &self,
+        ctx: &egui::Context,
+        uri: &str,
+        options: egui::TextureOptions,
+        size: SizeHint,
+    ) -> TextureLoadResult {
+        if !(uri.starts_with("bytes://") && uri.ends_with(".svg")) {
+            return Err(LoadError::NotSupported);
+        }
+        let key = (uri.to_owned(), size, options);
+        if let Some((source_size, texture)) = self.kept.lock().get(&key) {
+            let texture = SizedTexture::new(texture.id(), *source_size);
+            return Ok(TexturePoll::Ready { texture });
+        }
+        match ctx.try_load_image(uri, size)? {
+            ImagePoll::Pending { size } => Ok(TexturePoll::Pending { size }),
+            ImagePoll::Ready { image } => {
+                let source_size = image.source_size;
+                let handle = ctx.load_texture(uri, image, options);
+                let texture = SizedTexture::new(handle.id(), source_size);
+                let mut kept = self.kept.lock();
+                if kept.len() >= ICON_TEXTURES {
+                    kept.clear();
+                }
+                kept.insert(key, (source_size, handle));
+                Ok(TexturePoll::Ready { texture })
+            }
+        }
+    }
+
+    fn forget(&self, uri: &str) {
+        self.kept.lock().retain(|(kept, _, _), _| kept != uri);
+    }
+
+    fn forget_all(&self) {
+        self.kept.lock().clear();
+    }
+
+    fn byte_size(&self) -> usize {
+        let kept = self.kept.lock();
+        kept.values().map(|(_, texture)| texture.byte_size()).sum()
+    }
 }
 
 /// A static icon.
@@ -1251,6 +1321,38 @@ mod tests {
             assert!(galley.rows[0].glyphs.len() >= 10);
         });
         output.textures_delta.clear();
+    }
+
+    /// The texture `icon` is drawn with at `size` pixels.
+    fn icon_texture(ctx: &egui::Context, icon: Icon, size: u32) -> egui::TextureId {
+        let size = SizeHint::Size {
+            width: size,
+            height: size,
+            maintain_aspect_ratio: true,
+        };
+        match ctx.try_load_texture(icon.uri(), egui::TextureOptions::LINEAR, size) {
+            Ok(TexturePoll::Ready { texture }) => texture.id,
+            other => panic!("the icon is not ready: {:?}", other.err()),
+        }
+    }
+
+    /// An icon that shows another size while it is hovered or pressed keeps
+    /// the textures of both, instead of drawing the second one anew each
+    /// time.
+    #[test]
+    fn an_icon_keeps_the_texture_of_every_size_it_is_drawn_at() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let usual = icon_texture(&ctx, Icon::PlayFilled, 24);
+        let hovered = icon_texture(&ctx, Icon::PlayFilled, 18);
+        assert_ne!(usual, hovered);
+        for _ in 0..4 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |_ui| {
+                assert_eq!(icon_texture(&ctx, Icon::PlayFilled, 24), usual);
+            });
+            output.textures_delta.clear();
+        }
+        assert_eq!(icon_texture(&ctx, Icon::PlayFilled, 18), hovered);
     }
 
     /// Native desktop apps keep the arrow over buttons and switch to the
