@@ -72,9 +72,8 @@ const PREFETCH_LEAD: Duration = Duration::from_secs(15);
 /// How long to leave a track that would not open ahead of time alone. It
 /// will be tried again at the join, where the interface can say so.
 const PREFETCH_RETRY: Duration = Duration::from_secs(10);
-/// Silence for a stop at the end of a song, beyond what fills the device's
-/// own buffer: the last of the song comes out of the limiter in it, and a
-/// device can hold more than it was asked to.
+/// Silence behind a song that nothing follows. The limiter keeps the last
+/// few milliseconds back until more comes, and this is what brings them out.
 const PADDING: Duration = Duration::from_millis(50);
 /// How long a song whose audio stopped arriving waits before it is opened
 /// again, for each try in [`UNPROVEN_WINDOW`] after which no sound came
@@ -161,7 +160,7 @@ struct Open {
     /// track.
     drained: bool,
     /// Silence is queued behind that end, for a stop there: see
-    /// [`Worker::play_out`].
+    /// [`Worker::pad`].
     padded: bool,
     /// The track's ReplayGain, or one when it has none or the setting is
     /// off. It belongs to the track rather than to the chain because two
@@ -596,6 +595,9 @@ impl Worker {
             if self.open.len() < 2 && self.hand_over() {
                 return true;
             }
+            if self.pad_the_last_song() {
+                return true;
+            }
             if self.output.drained() {
                 // Nothing was ready in time, so this is the ordinary path:
                 // open the next track now, which is a wait on the network
@@ -671,8 +673,7 @@ impl Worker {
     /// queue moves on, and the next song opens as it does for a Next pressed
     /// while paused: at its start, until Play.
     fn play_out(&mut self) -> bool {
-        if self.open.back().is_some_and(|open| !open.padded) {
-            self.pad();
+        if self.pad() {
             return true;
         }
         if !self.output.drained() {
@@ -685,26 +686,32 @@ impl Worker {
         true
     }
 
-    /// Queues silence behind the end of the track being decoded. Without it
-    /// a stop there loses the last of the music: the limiter keeps some back
-    /// until more follows, and the device rests with its own buffer unplayed.
-    fn pad(&mut self) {
-        let Some(open) = self.open.back_mut() else {
-            return;
+    /// [`Worker::pad`] for the song a list ends with. `next_up` answers for
+    /// the one being heard, so a song joined behind it waits its turn.
+    fn pad_the_last_song(&mut self) -> bool {
+        self.open.len() < 2 && self.next_up().is_none() && self.pad()
+    }
+
+    /// Queues [`PADDING`] behind the end of the track being decoded, once.
+    /// Playback that stops there would otherwise lose the last of the music.
+    /// `false` if there is nothing to do.
+    fn pad(&mut self) -> bool {
+        let Some(open) = self.open.back_mut().filter(|open| !open.padded) else {
+            return false;
         };
         open.padded = true;
         let Some(rate) = self.output.current_rate() else {
-            return;
+            return true;
         };
-        let length = self.output.device_buffer() + PADDING;
-        let frames = (length.as_secs_f64() * f64::from(rate)) as usize;
+        let frames = (PADDING.as_secs_f64() * f64::from(rate)) as usize;
         let silence = vec![0.0; frames * CHANNELS];
         let shaped = self.chain.process(&silence, self.state.volume, open.gain);
         // Counted from before the end, so that no position is past it.
-        let from = open.fed.saturating_sub(length);
+        let from = open.fed.saturating_sub(PADDING);
         if let Err(message) = self.output.append(shaped, open.token, from) {
             self.fail(message);
         }
+        true
     }
 
     /// The audio of the track being decoded stopped arriving: its
@@ -2267,6 +2274,51 @@ mod tests {
         panic!("ten seconds on, it still is: {:?}", worker.state);
     }
 
+    /// The same for `ms` milliseconds, whatever playback does meanwhile.
+    fn listen_for(worker: &mut Worker, device: &fake::Device, ms: u64) -> Vec<f32> {
+        let mut heard = Vec::new();
+        for _ in 0..ms / 10 {
+            worker.follow();
+            worker.maintain();
+            while worker.pump() {}
+            worker.output.ahead();
+            let played = device.play(Duration::from_millis(10));
+            heard.extend(played.into_iter().step_by(CHANNELS));
+        }
+        heard
+    }
+
+    /// How many frames of what was heard are not silence.
+    fn sounding(heard: &[f32]) -> usize {
+        heard.iter().filter(|sample| **sample != 0.0).count()
+    }
+
+    /// How long a device holds sound before it plays it: what a sound server
+    /// makes of the usual 100 ms.
+    const HELD: Duration = Duration::from_millis(150);
+
+    /// Half a second after the sound ended the device still runs, for all it
+    /// knows not to have played yet. Another, and it rests.
+    fn assert_comes_to_rest(worker: &mut Worker, device: &fake::Device) {
+        assert!(!device.rests());
+        assert_eq!(sounding(&listen_for(worker, device, 600)), 0);
+        assert!(device.rests());
+    }
+
+    /// Plays the song `b` for 300 ms, alone in its list and at its own level.
+    /// It is all that is heard: its start fades in from silence, with nothing
+    /// before it that the device had kept.
+    fn assert_plays_nothing_but_the_next_song(worker: &mut Worker, device: &fake::Device) {
+        worker.queue.load(None, vec![Entry::known(song("b"))], 0);
+        worker.prefetch = ready("b", 300, B, Seam::Advance);
+        worker.start(true, 0);
+        let mut heard = listen_while(worker, device, Playback::Playing);
+        heard.extend(listen_for(worker, device, 500));
+        let faded_in = heard.iter().position(|sample| *sample > B - 0.001);
+        assert!(heard[..faded_in.expect("it plays")].is_sorted());
+        assert_eq!(sounding(&heard), 44_100 * 3 / 10, "every frame of it");
+    }
+
     /// How many frames at `level` there are in what was heard: one song's,
     /// without the silence, the other song and a fade.
     fn frames(heard: &[f32], level: f32) -> usize {
@@ -2284,29 +2336,98 @@ mod tests {
         assert_eq!(current.uri, track, "its row has left the queue");
     }
 
+    /// The end of a list is heard when it comes, down to what the limiter
+    /// holds back and what is still in the device when playback stops. The
+    /// device rests after that, and what plays next begins with none of it.
+    #[test]
+    fn a_list_is_heard_to_its_end_and_not_after_it() {
+        let (mut worker, device, _runtime) = starting(&["a"], 600);
+        device.hold(HELD);
+        let mut heard = listen_while(&mut worker, &device, Playback::Playing);
+        assert_eq!(worker.state.playback, Playback::Stopped);
+        heard.extend(listen_for(&mut worker, &device, 500));
+        assert_eq!(sounding(&heard), 44_100 * 6 / 10, "every frame of it");
+        assert_comes_to_rest(&mut worker, &device);
+        assert_plays_nothing_but_the_next_song(&mut worker, &device);
+    }
+
+    /// Two songs join at the frame where one ends, whatever the limiter and
+    /// the device hold then, and even if the second is opened only once the
+    /// first is decoded: a list's last song alone has silence behind it.
+    #[test]
+    fn a_song_that_another_follows_has_no_silence_behind_it() {
+        let (mut worker, device, _runtime) = starting(&["a", "b"], 400);
+        device.hold(HELD);
+        while worker.pump() {}
+        assert!(worker.open[0].drained);
+        worker.prefetch = ready("b", 400, B, Seam::Advance);
+        let mut heard = listen_while(&mut worker, &device, Playback::Playing);
+        heard.extend(listen_for(&mut worker, &device, 500));
+        let songs: Vec<_> = (heard.iter())
+            .skip_while(|sample| **sample == 0.0)
+            .take_while(|sample| **sample != 0.0)
+            .copied()
+            .collect();
+        assert_eq!(songs.len(), 2 * 44_100 * 4 / 10, "both in one piece");
+        assert_eq!(sounding(&heard), songs.len(), "and nothing after them");
+    }
+
+    /// Pause is heard as the fade it is, once the device gets to it, and not
+    /// as a cut with the fade left over for the next Play.
+    #[test]
+    fn a_pause_fades_out_and_leaves_nothing_in_the_device() {
+        let (mut worker, device, _runtime) = starting(&["a"], 2_000);
+        device.hold(HELD);
+        let mut heard = listen_for(&mut worker, &device, 500);
+        worker.handle(PlayerCommand::Toggle);
+        heard.extend(listen_for(&mut worker, &device, 500));
+        assert_eq!(heard.last(), Some(&0.0), "it is quiet by now");
+        // Falling from full level in 50 ms is a ten-thousandth a frame.
+        let steps = heard.windows(2).map(|pair| (pair[1] - pair[0]).abs());
+        let step = steps.skip(44_100 / 2).fold(0.0, f32::max);
+        assert!(step < 0.001, "a cut of {step}");
+        assert_comes_to_rest(&mut worker, &device);
+        assert_plays_nothing_but_the_next_song(&mut worker, &device);
+    }
+
+    /// Play soon after a Pause finds the device still going, and it is not to
+    /// rest under the music then.
+    #[test]
+    fn a_play_soon_after_a_pause_keeps_the_device_going() {
+        let (mut worker, device, _runtime) = starting(&["a"], 3_000);
+        listen_for(&mut worker, &device, 500);
+        worker.handle(PlayerCommand::Toggle);
+        listen_for(&mut worker, &device, 500);
+        assert!(!device.rests());
+        worker.handle(PlayerCommand::Toggle);
+        let heard = listen_for(&mut worker, &device, 1_000);
+        assert!(!device.rests());
+        assert!(frames(&heard, A) > 44_100 * 9 / 10, "the song goes on");
+    }
+
     /// The end of a song as a sleep timer: all of the song is heard, down to
-    /// what the limiter holds back, and nothing of the next. The device goes
-    /// on until its own buffer has played out too. The next song then waits
-    /// at its start, and Play carries on with it.
+    /// what the limiter and the device hold back, and nothing of the next.
+    /// That one then waits at its start, and Play carries on with it.
     #[test]
     fn a_sleep_timer_stops_between_two_songs() {
         let (mut worker, device, _runtime) = starting(&["a", "b"], 600);
+        device.hold(HELD);
         worker.prefetch = ready("b", 1_000, B, Seam::Advance);
         worker.handle(SONG_END);
         assert_eq!(worker.state.sleep, Some(SleepTimer::SongEnd));
-        let heard = listen_while(&mut worker, &device, Playback::Playing);
-        let sounding = heard.iter().filter(|sample| **sample != 0.0).count();
-        assert_eq!(sounding, 44_100 * 6 / 10, "every frame of the song");
+        let mut heard = listen_while(&mut worker, &device, Playback::Playing);
+        assert_waits_on(&worker, "sonic:track:b");
+        heard.extend(listen_for(&mut worker, &device, 500));
+        assert_eq!(sounding(&heard), 44_100 * 6 / 10, "every frame of the song");
         assert!(heard.iter().all(|sample| *sample < A + 0.001), "no other");
-        let after = heard.iter().rev().take_while(|sample| **sample == 0.0);
-        let buffer = worker.output.device_buffer().as_millis() as usize;
-        assert!(after.count() >= 44_100 * buffer / 1_000);
+        assert_comes_to_rest(&mut worker, &device);
         assert_waits_on(&worker, "sonic:track:b");
 
         worker.handle(PlayerCommand::Toggle);
-        let heard = listen_while(&mut worker, &device, Playback::Playing);
+        let mut heard = listen_while(&mut worker, &device, Playback::Playing);
+        assert_eq!(worker.state.playback, Playback::Stopped);
+        heard.extend(listen_for(&mut worker, &device, 500));
         assert!(frames(&heard, B) > 44_100 * 9 / 10, "the next song plays");
-        assert_eq!(worker.state.playback, Playback::Stopped, "to its end");
     }
 
     /// For the last half second of a song the next one is in the sink behind
@@ -2349,9 +2470,7 @@ mod tests {
         worker.handle(PlayerCommand::Sleep(None));
         worker.prefetch = ready("b", 1_000, B, Seam::Advance);
         let heard = listen_while(&mut worker, &device, Playback::Playing);
-        // The limiter still holds the end of the last song in a list.
-        let next = frames(&heard, B) * 1_000 / 44_100;
-        assert!((990..=1_000).contains(&next), "{next} ms of the next song");
+        assert_eq!(frames(&heard, B), 44_100, "all of the next song");
         assert_eq!(worker.state.playback, Playback::Stopped);
     }
 

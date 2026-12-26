@@ -342,7 +342,8 @@ pub struct StructuredLyrics {
     pub line: Vec<Line>,
     pub display_artist: Option<String>,
     pub display_title: Option<String>,
-    /// Milliseconds to shift every line by.
+    /// How many milliseconds sooner every line is sung than it says, or
+    /// later if negative.
     pub offset: Option<f64>,
     /// "main", "translation" or "pronunciation" (songLyrics v2).
     pub kind: Option<String>,

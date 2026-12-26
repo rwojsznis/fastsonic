@@ -56,7 +56,8 @@ pub(crate) fn engine_buffer(
 /// a paused player still had the device asking for sound and the mixer
 /// making silence for it, for as long as the app stayed open. Pausing the
 /// stream stops those callbacks but keeps the device open, so Play starts
-/// again at once.
+/// again at once. It also keeps the sound the device has taken and not yet
+/// played, which is what is heard first then.
 pub(crate) struct DeviceStream {
     stream: Box<dyn StreamTrait>,
     pub(crate) mixer: rodio::mixer::Mixer,
@@ -67,11 +68,12 @@ pub(crate) struct DeviceStream {
     gaps: Arc<Gaps>,
 }
 
-/// What the callback has seen of the device's timeline: the gaps it
-/// played, and how many times it was stopped and started, after which its
-/// timeline starts again.
+/// What the callback has seen of the device's timeline: the frames it took,
+/// the gaps it played, and how many times it was stopped and started, after
+/// which its timeline starts again.
 #[derive(Default)]
 struct Gaps {
+    taken: AtomicU64,
     played: AtomicU64,
     epoch: AtomicU64,
 }
@@ -105,27 +107,43 @@ impl DeviceStream {
         self.running
     }
 
-    /// A stream with no device behind it, and the sound it would play.
+    /// A stream with no device behind it, and what stands in for that.
     #[cfg(test)]
-    pub(crate) fn deviceless(channels: u16, sample_rate: u32) -> (Self, rodio::mixer::MixerSource) {
-        struct NoDevice;
-        impl StreamTrait for NoDevice {
+    pub(crate) fn deviceless(channels: u16, sample_rate: u32) -> (Self, NoDevice) {
+        struct Transport(Arc<AtomicBool>);
+        impl StreamTrait for Transport {
             fn play(&self) -> Result<(), cpal::PlayStreamError> {
+                self.0.store(true, Ordering::Relaxed);
                 Ok(())
             }
             fn pause(&self) -> Result<(), cpal::PauseStreamError> {
+                self.0.store(false, Ordering::Relaxed);
                 Ok(())
             }
         }
         let (mixer, sound) = rodio::mixer::mixer(channels, sample_rate);
+        let running = Arc::new(AtomicBool::new(true));
+        let gaps = Arc::new(Gaps::default());
         let stream = Self {
-            stream: Box::new(NoDevice),
+            stream: Box::new(Transport(Arc::clone(&running))),
             mixer,
             sample_rate,
             running: true,
-            gaps: Arc::default(),
+            gaps: Arc::clone(&gaps),
         };
-        (stream, sound)
+        let device = NoDevice {
+            sound,
+            channels: usize::from(channels),
+            running,
+            gaps,
+        };
+        (stream, device)
+    }
+
+    /// How many frames the device has taken since the stream opened. It
+    /// plays them later, by as much as it holds.
+    pub(crate) fn taken(&self) -> u64 {
+        self.gaps.taken.load(Ordering::Relaxed)
     }
 
     /// How many times the device played silence because the callback came
@@ -165,6 +183,30 @@ impl DeviceStream {
             }
             Err(error) => log::warn!("cannot pause the audio output: {error}"),
         }
+    }
+}
+
+/// The device's side of [`DeviceStream::deviceless`].
+#[cfg(test)]
+pub(crate) struct NoDevice {
+    sound: rodio::mixer::MixerSource,
+    channels: usize,
+    running: Arc<AtomicBool>,
+    gaps: Arc<Gaps>,
+}
+
+#[cfg(test)]
+impl NoDevice {
+    /// Whether the stream is paused, so that nothing may be taken.
+    pub(crate) fn rests(&self) -> bool {
+        !self.running.load(Ordering::Relaxed)
+    }
+
+    /// The next `frames` of the sound, taken as the callback does.
+    pub(crate) fn take(&mut self, frames: usize) -> impl Iterator<Item = f32> {
+        assert!(!self.rests(), "a device at rest asks for nothing");
+        self.gaps.taken.fetch_add(frames as u64, Ordering::Relaxed);
+        self.sound.by_ref().take(frames * self.channels)
     }
 }
 
@@ -225,10 +267,12 @@ fn build_stream(
                 for out in data.iter_mut() {
                     *out = source.next().map(T::from_sample_).unwrap_or(T::EQUILIBRIUM);
                 }
+                let frames = (data.len() / channels) as u64;
+                gaps.taken.fetch_add(frames, Ordering::Relaxed);
                 if timeline.observe(
                     gaps.epoch.load(Ordering::Relaxed),
                     info.timestamp().playback,
-                    (data.len() / channels) as u64,
+                    frames,
                     rate,
                 ) {
                     gaps.played.fetch_add(1, Ordering::Relaxed);
