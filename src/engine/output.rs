@@ -58,6 +58,12 @@ const REOPEN_GRACE: Duration = Duration::from_secs(2);
 /// How often it is tried meanwhile.
 const REOPEN_EVERY: Duration = Duration::from_millis(100);
 
+/// How much silence the device takes before it rests. It holds sound that it
+/// has taken and not yet played, and resting it at once would keep that for
+/// the next Play, which would begin with the end of the song before. More
+/// than the longest buffer Settings allows and what a sound server adds.
+const REST_AFTER: Duration = Duration::from_secs(1);
+
 /// What a look at the device found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Maintained {
@@ -94,8 +100,8 @@ pub(crate) struct Heard {
 /// The device, once it is open.
 struct Stream {
     sink: rodio::Sink,
-    /// Paused with the sink once Pause has played out, so a paused player
-    /// costs the device and the mixer nothing.
+    /// Paused once Pause or the last song has played out, so a player at
+    /// rest costs the device and the mixer nothing.
     stream: DeviceStream,
     /// The name of the device the stream was opened on.
     device_name: Option<String>,
@@ -117,6 +123,9 @@ struct Stream {
     volume: Arc<VolumeRamp>,
     /// Pause waits for the ramp to reach silence before pausing rodio.
     pause_pending: bool,
+    /// With nothing more to give the device: how many frames it will have
+    /// taken when it has played all the sound among them, and rests.
+    rest_at: Option<u64>,
     /// The device's underruns, as last logged.
     underruns: Underruns,
 }
@@ -151,6 +160,7 @@ impl Stream {
             transport,
             volume: VolumeRamp::at(rate, volume),
             pause_pending: false,
+            rest_at: None,
             underruns: Underruns::default(),
         }
     }
@@ -168,11 +178,15 @@ impl Stream {
     }
 
     fn resume_device(&mut self) {
+        self.rest_at = None;
         self.stream.resume(&self.failed);
     }
 
+    /// Has the device rest once it has played what it holds: see
+    /// [`REST_AFTER`].
     fn rest_device(&mut self) {
-        self.stream.pause(&self.failed);
+        let silence = u64::from(self.rate) * REST_AFTER.as_millis() as u64 / 1_000;
+        self.rest_at = Some(self.stream.taken() + silence);
     }
 }
 
@@ -488,17 +502,6 @@ impl Output {
             .is_none_or(|(_, claim)| claim.take_back())
     }
 
-    /// How much sound the device may still hold once [`Output::drained`]
-    /// says that the queue has been played. Resting the device then cuts
-    /// that off, and it is heard at the next Play instead.
-    pub(crate) fn device_buffer(&self) -> Duration {
-        let longest = *crate::sink::BUFFER_MS_RANGE.end();
-        let asked = self
-            .buffer_ms
-            .clamp(crate::sink::DEFAULT_BUFFER_MS, longest);
-        Duration::from_millis(u64::from(asked))
-    }
-
     /// Arms the wake for when the device has played `refill` of what is
     /// queued, for a caller about to wait for it. `false` when nothing is
     /// queued and there is no room to wait for.
@@ -519,7 +522,7 @@ impl Output {
     pub(crate) fn queued(&mut self) -> Duration {
         match &mut self.open {
             Some(stream) => {
-                settle_pause(stream);
+                settle(stream);
                 stream.clock.queued(stream.sink.len())
             }
             None => Duration::ZERO,
@@ -533,7 +536,7 @@ impl Output {
     pub(crate) fn ahead(&mut self) -> Duration {
         match &mut self.open {
             Some(stream) => {
-                settle_pause(stream);
+                settle(stream);
                 stream.clock.ahead(stream.sink.len(), stream.sink.get_pos())
             }
             None => Duration::ZERO,
@@ -551,7 +554,7 @@ impl Output {
         let Some(stream) = &mut self.open else {
             return self.lost.as_ref()?.heard;
         };
-        settle_pause(stream);
+        settle(stream);
         stream.clock.heard(stream.sink.len(), stream.sink.get_pos())
     }
 
@@ -560,7 +563,7 @@ impl Output {
         let Some(stream) = &mut self.open else {
             return true;
         };
-        settle_pause(stream);
+        settle(stream);
         stream.sink.empty()
     }
 
@@ -582,7 +585,7 @@ impl Output {
         if let Some(stream) = &mut self.open {
             stream.transport.fade_out();
             stream.pause_pending = true;
-            settle_pause(stream);
+            settle(stream);
         }
     }
 
@@ -638,14 +641,19 @@ impl Output {
     }
 }
 
-fn settle_pause(stream: &mut Stream) {
+/// Finishes a Pause whose fade has gone to the device, and has the device
+/// stop asking for sound once it has played that too. The engine looks at
+/// the queue every time round its loop, which is what gets here in time.
+fn settle(stream: &mut Stream) {
     if stream.pause_pending && (stream.transport.silent() || stream.sink.empty()) {
         stream.sink.pause();
         stream.transport.close();
         stream.pause_pending = false;
-        // With the fade played out, the device can stop asking for sound
-        // until Play.
         stream.rest_device();
+    }
+    if stream.rest_at.is_some_and(|at| stream.stream.taken() >= at) {
+        stream.rest_at = None;
+        stream.stream.pause(&stream.failed);
     }
 }
 
@@ -1191,6 +1199,7 @@ fn open_device(
 #[cfg(test)]
 pub(crate) mod fake {
     use super::*;
+    use crate::sink::NoDevice;
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -1202,9 +1211,27 @@ pub(crate) mod fake {
         /// The rate it opens at; `None` while it is unplugged.
         rate: Option<u32>,
         tries: usize,
-        /// The sound of the stream last opened on it, and that stream's way
-        /// of saying that it died.
-        open: Option<(rodio::mixer::MixerSource, Arc<AtomicBool>)>,
+        /// The stream last opened on it.
+        open: Option<Opened>,
+    }
+
+    struct Opened {
+        device: NoDevice,
+        /// What it has taken and not yet played.
+        held: VecDeque<f32>,
+        /// Its way of saying that it died.
+        failed: Arc<AtomicBool>,
+    }
+
+    impl State {
+        fn stream(&mut self) -> &mut Opened {
+            self.open.as_mut().expect("a stream open on it")
+        }
+
+        fn frames(&self, length: Duration) -> usize {
+            let rate = self.rate.expect("a device plugged in");
+            (length.as_secs_f64() * f64::from(rate)) as usize
+        }
     }
 
     impl Device {
@@ -1217,9 +1244,13 @@ pub(crate) mod fake {
                 let mut state = state.borrow_mut();
                 state.tries += 1;
                 let rate = state.rate.ok_or(OpenError::NoDevice)?;
-                let (stream, sound) = DeviceStream::deviceless(CHANNELS as u16, rate);
+                let (stream, device) = DeviceStream::deviceless(CHANNELS as u16, rate);
                 let failed = Arc::new(AtomicBool::new(false));
-                state.open = Some((sound, Arc::clone(&failed)));
+                state.open = Some(Opened {
+                    device,
+                    held: VecDeque::new(),
+                    failed: Arc::clone(&failed),
+                });
                 Ok(Stream::new(stream, None, failed, volume, playing))
             });
             // Nothing for the system's default output to be compared with.
@@ -1235,18 +1266,34 @@ pub(crate) mod fake {
         pub(crate) fn unplug(&self) {
             let mut state = self.0.borrow_mut();
             state.rate = None;
-            if let Some((_, failed)) = &state.open {
-                failed.store(true, Ordering::Relaxed);
+            if let Some(open) = &state.open {
+                open.failed.store(true, Ordering::Relaxed);
             }
         }
 
-        /// Plays the next `length` of what it was given, and answers with it.
+        /// From here on it takes its sound `length` before it plays it, as a
+        /// device does. Without this it plays what it takes.
+        pub(crate) fn hold(&self, length: Duration) {
+            let mut state = self.0.borrow_mut();
+            let samples = state.frames(length) * CHANNELS;
+            state.stream().held = vec![0.0; samples].into();
+        }
+
+        /// Runs for `length`, and answers with what is heard. At rest that is
+        /// nothing, and it keeps what it holds.
         pub(crate) fn play(&self, length: Duration) -> Vec<f32> {
             let mut state = self.0.borrow_mut();
-            let rate = state.rate.expect("a device plugged in");
-            let samples = (length.as_secs_f64() * f64::from(rate)) as usize * CHANNELS;
-            let (sound, _) = state.open.as_mut().expect("a stream open on it");
-            sound.take(samples).collect()
+            let frames = state.frames(length);
+            let open = state.stream();
+            if open.device.rests() {
+                return vec![0.0; frames * CHANNELS];
+            }
+            open.held.extend(open.device.take(frames));
+            open.held.drain(..frames * CHANNELS).collect()
+        }
+
+        pub(crate) fn rests(&self) -> bool {
+            self.0.borrow_mut().stream().device.rests()
         }
 
         /// How many times it was asked to open.
@@ -1408,8 +1455,9 @@ mod tests {
 
     /// A paused player stops the device asking for sound once the fade has
     /// played out, and Play or a playing restart starts it again; filling
-    /// the queue while paused leaves it resting. Needs an output, so a
-    /// machine without audio has nothing to check.
+    /// the queue while paused leaves it resting. The second it has to play
+    /// what it holds is cut short here. Needs an output, so a machine without
+    /// audio has nothing to check.
     #[test]
     fn pause_rests_the_device_and_play_wakes_it() {
         let mut output = Output::new(
@@ -1423,6 +1471,12 @@ mod tests {
             return;
         };
         let running = |output: &Output| output.open.as_ref().map(|open| open.stream.running());
+        let rests = |output: &mut Output| {
+            let open = output.open.as_mut().expect("it is open");
+            open.rest_at = open.rest_at.map(|_| 0);
+            output.queued();
+            running(output) == Some(false)
+        };
         // Silence, so a test run plays nothing on the speakers.
         let silence = vec![0.0; rate as usize / 10 * CHANNELS];
         assert_eq!(running(&output), Some(false), "opened paused, it rests");
@@ -1437,9 +1491,10 @@ mod tests {
             std::thread::sleep(ms(20));
             output.queued();
         }
-        assert_eq!(running(&output), Some(false), "paused, the device rests");
+        assert_eq!(running(&output), Some(true), "it has that to play first");
+        assert!(rests(&mut output), "paused, the device rests");
         output.pause();
-        assert_eq!(running(&output), Some(false), "pausing twice is harmless");
+        assert!(rests(&mut output), "pausing twice is harmless");
 
         output.append(&silence, 1, ms(100)).unwrap();
         assert_eq!(
@@ -1452,7 +1507,7 @@ mod tests {
         assert_eq!(running(&output), Some(true), "Play wakes it");
 
         output.restart(false);
-        assert_eq!(running(&output), Some(false), "a paused seek rests it");
+        assert!(rests(&mut output), "a paused seek rests it");
         output.restart(true);
         assert_eq!(running(&output), Some(true), "a playing one wakes it");
         output.pause();
@@ -1866,7 +1921,8 @@ mod tests {
             output.append(&silence, 7, ms(100 * chunk)).unwrap();
         }
         // The device stops asking while the sink still means to play.
-        output.open.as_mut().unwrap().rest_device();
+        let open = output.open.as_mut().unwrap();
+        open.stream.pause(&open.failed);
         std::thread::sleep(ms(100));
         let start = Instant::now();
         let look = |output: &mut Output, at: Duration| output.maintain_at(start + at).unwrap();

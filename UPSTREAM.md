@@ -319,7 +319,8 @@ Taken and adapted to Fastsonic:
   together, and the window's minimum width makes room for an open Queue or
   Lyrics panel (`e18b1b2`; the fork's bar has one badge, not two).
 - The audio device rests while playback is paused (`2f81a7f`), ported into
-  the engine's own output: a queue filled while paused leaves it resting.
+  the engine's own output: a queue filled while paused leaves it resting,
+  and it plays the sound it still holds before it rests.
 - Two touchpad fixes from the scrolling upstream moved into fastframe-scroll
   (`5b70e3b`), applied to the fork's own copy: gestures are timed on the
   input clock, and only a frame's first pass may end one or move the glide.
