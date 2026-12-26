@@ -20,7 +20,10 @@ use anyhow::{Context, Result, anyhow};
 use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
+use symphonia::core::formats::well_known::FORMAT_ID_MP3;
+use symphonia::core::formats::{
+    FormatId, FormatOptions, FormatReader, SeekMode, SeekTo, TrackType,
+};
 use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::{Time, TimeBase};
@@ -225,7 +228,7 @@ impl Decoder {
             .ok_or_else(|| anyhow!("the file holds no audio track this build can decode"))?;
         let track_id = track.id;
         let time_base = track.time_base;
-        let window = window(track);
+        let window = window(reader.format_info().format, track);
         let params: AudioCodecParameters = track
             .codec_params
             .as_ref()
@@ -477,36 +480,52 @@ fn time_to_duration(time: Time) -> Duration {
 /// What one packet says about itself, in the track's time base.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Timing {
-    /// The timestamp of the first frame the decoder will produce for it.
+    /// The timestamp of the first frame encoded in it, music or not.
     pts: i64,
-    /// How many of those frames are music.
+    /// How many of its frames are music, or for MP3 how many there are:
+    /// see [`Timing::trimmed`].
     dur: u64,
     trim_start: u64,
     trim_end: u64,
 }
 
+impl Timing {
+    /// Whether a decoder that handed back `frames` has applied the trims.
+    ///
+    /// `dur` is meant to leave the trimmed frames out, and does for Ogg.
+    /// Symphonia 0.6 counts them in for MP3, so there the trims are what is
+    /// missing from it.
+    fn trimmed(&self, frames: u64) -> bool {
+        frames == self.dur || frames + self.trim_start + self.trim_end == self.dur
+    }
+}
+
 /// The music inside the frames a track's encoder wrote.
 ///
-/// Symphonia reports the encoder's warm-up and padding twice over, and no
-/// container fills in both:
+/// Symphonia reports the encoder's warm-up and padding in two places, and
+/// what a file has in them depends on its container:
 ///
-/// - **On the packet** (`trim_start` / `trim_end`). Ogg computes them from
-///   the granule positions; the MP3 and Vorbis *decoders* then apply them
-///   themselves, and no other decoder does — including `src/opus.rs`, which
-///   is why the Opus fixture arrives with its 312-frame pre-skip intact.
-/// - **On the track** (`delay` / `padding`), which nothing applies. MP3
-///   puts the LAME delay here and nowhere else, and numbers its frames from
-///   `-delay` so that the music starts at zero; Ogg Opus puts the pre-skip
-///   here and starts at zero, so the music starts at `delay`.
+/// - **On the packet** (`trim_start` / `trim_end`). MP3 takes them from the
+///   LAME tag and Ogg from the granule positions; the MP3 and Vorbis
+///   *decoders* then apply them themselves, and no other decoder does —
+///   including `src/opus.rs`, which leaves an Opus file its padding.
+/// - **On the track** (`delay` / `padding`), which nothing applies. For MP3
+///   and Vorbis it repeats what is on the packets. Ogg Opus puts the
+///   pre-skip here and nowhere else.
 ///
-/// `start_ts + delay` is the first frame of music under both conventions.
-/// The end is `num_frames` later, which is exact for the containers that
-/// count only playable frames (MP3, FLAC, MP4) and an over-estimate for
-/// Ogg, which counts the encoder's as well — harmless, because Ogg is also
-/// the one that reports its padding on the packets.
-fn window(track: &symphonia::core::formats::Track) -> Option<Window> {
-    let delay = i64::from(track.delay.unwrap_or(0));
-    let start = track.start_ts.get().checked_add(delay)?;
+/// `start_ts + delay` is the first frame of music, except for MP3: its
+/// frames are numbered from `-delay` so that the music starts at zero, but
+/// `start_ts` says zero as well. The end is `num_frames` later, which is
+/// exact for the containers that count only playable frames (MP3, FLAC,
+/// MP4) and an over-estimate for Ogg, which counts the encoder's as well —
+/// harmless, because Ogg reports its padding on the packets.
+fn window(format: FormatId, track: &symphonia::core::formats::Track) -> Option<Window> {
+    let start = if format == FORMAT_ID_MP3 {
+        0
+    } else {
+        let delay = i64::from(track.delay.unwrap_or(0));
+        track.start_ts.get().checked_add(delay)?
+    };
     let end = track
         .num_frames
         .and_then(|frames| i64::try_from(frames).ok())
@@ -519,8 +538,9 @@ fn window(track: &symphonia::core::formats::Track) -> Option<Window> {
 ///
 /// `frames` is what the decoder produced, `most` the largest trim to
 /// believe. A packet whose own trims have already been applied by its
-/// decoder is recognised by its frame count, which is the only honest way
-/// to tell: symphonia leaves the choice to each decoder and they disagree.
+/// decoder is recognised by its frame count ([`Timing::trimmed`]), which is
+/// the only honest way to tell: symphonia leaves the choice to each decoder
+/// and they disagree.
 fn trim(packet: Timing, frames: usize, window: Option<Window>, most: u32) -> Trim {
     let mut head = 0;
     let mut tail = 0;
@@ -528,7 +548,7 @@ fn trim(packet: Timing, frames: usize, window: Option<Window>, most: u32) -> Tri
     // Where the frame at index 0 sits in the track. A decoder that trimmed
     // for us handed back the music, which starts `trim_start` in.
     let mut first = packet.pts;
-    if trims > 0 && frames as u64 == packet.dur {
+    if trims > 0 && packet.trimmed(frames as u64) {
         first += packet.trim_start as i64;
     } else if trims > 0 {
         head = (packet.trim_start as usize).min(frames);
@@ -598,6 +618,7 @@ mod tests {
     use std::num::NonZero;
 
     use symphonia::core::formats::Track;
+    use symphonia::core::formats::well_known::{FORMAT_ID_FLAC, FORMAT_ID_OGG};
     use symphonia::core::units::Timestamp;
 
     /// One second of frames at 48 kHz, the cap the real decoder passes.
@@ -622,7 +643,8 @@ mod tests {
     #[test]
     fn an_opus_track_loses_its_pre_skip() {
         let music = 384_000;
-        let window = window(&track(Some(312), 0, Some(music + 312 + 648))).expect("a window");
+        let track = track(Some(312), 0, Some(music + 312 + 648));
+        let window = window(FORMAT_ID_OGG, &track).expect("a window");
         assert_eq!(
             window,
             Window {
@@ -662,14 +684,15 @@ mod tests {
         );
     }
 
-    /// MP3, where the LAME delay is on the track and nowhere else, and the
-    /// frames are numbered from `-delay` so that the music starts at zero.
-    /// Symphonia applies none of it, so a gapless album of MP3s needs this
-    /// as much as an Opus one does.
+    /// MP3, as symphonia describes a file from LAME: the delay is on the
+    /// track, which says it starts at zero, and on the first packet, which
+    /// is numbered from `-delay`. The decoder trims by itself, and `dur`
+    /// counts what it trimmed. Nothing is left to do here.
     #[test]
-    fn an_mp3_starts_where_its_music_starts() {
+    fn an_mp3_is_trimmed_by_its_decoder_alone() {
         let music = 441_000;
-        let window = window(&track(Some(1_105), -1_105, Some(music))).expect("a window");
+        let track = track(Some(1_105), 0, Some(music));
+        let window = window(FORMAT_ID_MP3, &track).expect("a window");
         assert_eq!(
             window,
             Window {
@@ -677,37 +700,33 @@ mod tests {
                 end: Some(441_000)
             }
         );
-        let first = Timing {
-            pts: -1_105,
+        let packet = |pts, trim_start, trim_end| Timing {
+            pts,
             dur: 1_152,
-            ..Timing::default()
+            trim_start,
+            trim_end,
         };
-        assert_eq!(
-            trim(first, 1_152, Some(window), MOST),
-            Trim {
-                head: 1_105,
-                tail: 0
-            }
-        );
-        // The last packet runs past the end of the music by its padding.
-        let last = Timing {
-            pts: 440_000,
-            dur: 1_152,
-            ..Timing::default()
-        };
-        assert_eq!(
-            trim(last, 1_152, Some(window), MOST),
-            Trim { head: 0, tail: 152 }
-        );
+        for (packet, frames) in [
+            (packet(-1_105, 1_105, 0), 47),
+            (packet(47, 0, 0), 1_152),
+            (packet(440_111, 0, 263), 889),
+        ] {
+            assert_eq!(
+                trim(packet, frames, Some(window), MOST),
+                Trim::default(),
+                "{packet:?} lost music"
+            );
+        }
     }
 
-    /// Vorbis and MP3 packets are trimmed by their own decoders. Trimming
-    /// them again here would cut the first frames of the music, so the
-    /// frame count is what decides: a decoder that trimmed handed back
-    /// `dur` frames, one that did not handed back all of them.
+    /// Vorbis packets are trimmed by their decoder too, and there `dur`
+    /// leaves the trimmed frames out. The frame count decides: a decoder
+    /// that trimmed handed back `dur` frames, one that did not handed back
+    /// all of them.
     #[test]
     fn a_decoder_that_trimmed_for_us_is_not_trimmed_twice() {
-        let window = window(&track(Some(64), -64, Some(352_800))).expect("a window");
+        let track = track(Some(64), -64, Some(352_800));
+        let window = window(FORMAT_ID_OGG, &track).expect("a window");
         assert_eq!(window.start, 0);
         let packet = Timing {
             pts: -64,
@@ -730,7 +749,7 @@ mod tests {
     /// every frame of every packet is kept — including the short last one.
     #[test]
     fn a_track_without_an_encoder_delay_keeps_every_frame() {
-        let whole = window(&track(None, 0, Some(441_000))).expect("a window");
+        let whole = window(FORMAT_ID_FLAC, &track(None, 0, Some(441_000))).expect("a window");
         for pts in [0, 220_500, 436_904] {
             let packet = Timing {
                 pts,
@@ -744,7 +763,8 @@ mod tests {
             );
         }
         // A track that will not say how long it is keeps its tail.
-        assert_eq!(window(&track(None, 0, None)).expect("a window").end, None);
+        let endless = window(FORMAT_ID_FLAC, &track(None, 0, None)).expect("a window");
+        assert_eq!(endless.end, None);
     }
 
     /// The guard: if the sums say a second of the track is the encoder
@@ -959,18 +979,91 @@ pub(crate) mod format_tests {
     }
 
     fn opened(file: Vec<u8>, out_rate: u32, size: Option<u64>) -> Decoder {
+        opened_as("wav", file, out_rate, size)
+    }
+
+    fn opened_as(suffix: &str, file: Vec<u8>, out_rate: u32, size: Option<u64>) -> Decoder {
         let server = Server::new(file.clone(), Silence::Never);
         let stream = Stream {
             url: server.url.clone(),
             id: "1".into(),
             size: Some(size.unwrap_or(file.len() as u64)),
-            suffix: Some("wav".into()),
+            suffix: Some(suffix.into()),
             mime: None,
             kbps: Some(1_411),
             bit_depth: Some(24),
             cache: None,
         };
-        Decoder::open(http(), stream, out_rate).expect("a WAV opens")
+        Decoder::open(http(), stream, out_rate).expect("it opens")
+    }
+
+    /// The song `tone.<suffix>` of `tests/fixtures/audio`, opened for an
+    /// output at `rate`, which is its own.
+    fn encoded(suffix: &str, rate: u32) -> Decoder {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/audio/tone")
+            .with_extension(suffix);
+        let file = std::fs::read(path).expect("a fixture");
+        opened_as(suffix, file, rate, None)
+    }
+
+    /// The tone those songs were encoded from, a sample for each frame.
+    fn tone(rate: u32) -> Vec<f32> {
+        (0..=rate / 4)
+            .map(|frame| {
+                let t = f64::from(frame) / f64::from(rate);
+                let turns = 300.0 * t + 1_000.0 * t * t;
+                0.5 * (std::f64::consts::TAU * turns).sin() as f32
+            })
+            .collect()
+    }
+
+    /// Everything `decoder` still has, a sample for each frame.
+    fn rest_of(mut decoder: Decoder) -> Vec<f32> {
+        let mut heard = Vec::new();
+        while let Some(chunk) = decoder.next().expect("it decodes") {
+            heard.extend(chunk.iter().step_by(CHANNELS));
+        }
+        heard
+    }
+
+    /// How far the worst frame of `heard` is from its frame of `tone`.
+    fn furthest(heard: &[f32], tone: &[f32]) -> f32 {
+        let off = |(heard, tone): (&f32, &f32)| (heard - tone).abs();
+        heard.iter().zip(tone).map(off).fold(0.0, f32::max)
+    }
+
+    /// Encoders put silence around the music, and each of these files says
+    /// how much in its own way: see [`window`]. All of the music plays and
+    /// nothing else, so two songs join without a gap or a jump.
+    #[test]
+    fn an_encoded_song_plays_from_its_first_frame_to_its_last() {
+        for (suffix, rate) in [("mp3", 44_100), ("ogg", 44_100), ("opus", 48_000)] {
+            let (heard, tone) = (rest_of(encoded(suffix, rate)), tone(rate));
+            assert_eq!(heard.len(), tone.len(), "{suffix}");
+            let furthest = furthest(&heard, &tone);
+            assert!(furthest < 0.05, "{suffix}: {furthest} from the tone");
+        }
+    }
+
+    /// A seek into the first packets of an MP3 plays from where it says it
+    /// landed, rather than from the end of the encoder's delay after that.
+    #[test]
+    fn an_mp3_plays_from_where_a_seek_landed() {
+        let tone = tone(44_100);
+        for ms in [0, 10, 40, 100] {
+            let mut decoder = encoded("mp3", 44_100);
+            let landed = decoder.seek(Duration::from_millis(ms)).expect("it seeks");
+            assert!(landed <= Duration::from_millis(ms), "{landed:?}");
+            let from = (landed.as_secs_f64() * 44_100.0).round() as usize;
+            let heard = rest_of(decoder);
+            assert_eq!(heard.len(), tone.len() - from, "{ms} ms");
+            // An MP3 packet builds on those before it, so the first few after
+            // a jump are not yet the music.
+            let caught_up = 3 * 1_152;
+            let furthest = furthest(&heard[caught_up..], &tone[from + caught_up..]);
+            assert!(furthest < 0.05, "{ms} ms: {furthest} from the tone");
+        }
     }
 
     /// The codec, the rate and the bit depth are the file's own, from its
