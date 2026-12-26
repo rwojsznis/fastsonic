@@ -143,8 +143,9 @@ impl Lyrics {
 ///
 /// This replaces the former transcription source and is better than what it
 /// replaces: `start` is already in milliseconds, per line, and the server
-/// says outright whether the set is synced. `offset` shifts every line, the
-/// way an `.lrc` file's `[offset:]` tag does.
+/// says outright whether the set is synced. A positive `offset` makes every
+/// line start that much sooner, the way an `.lrc` file's `[offset:]` tag
+/// does.
 ///
 /// The words are timed beside the lines, under `songLyrics` v2, or by the
 /// stamps an `.lrc` file puts before each word where the server does not know
@@ -187,7 +188,7 @@ pub fn from_subsonic(list: &crate::api::subsonic::LyricsList) -> Option<Lyrics> 
             let copies = set.line.iter().filter(|copy| copy.value == line.value);
             let starts = copies.filter_map(|copy| copy.start);
             let timed_from = nearest_start(starts, &words).unwrap_or(start);
-            Line::sung(start + offset, timed_from, &text, &words)
+            Line::sung(start - offset, timed_from, &text, &words)
         })
         .collect();
     Some(Lyrics {
@@ -885,8 +886,10 @@ fn stamp(text: &str, open: char, close: char) -> Option<(u32, usize)> {
 // ---- cache ------------------------------------------------------------------
 
 /// The shape of a cached answer. One in another shape is asked for again, so
-/// nobody waits a month for what the parser has since learned to read.
-const CACHE_VERSION: u32 = 2;
+/// nobody waits a month for what the parser has since learned to read, or
+/// for the end of a mistake: version 2 moved lines the wrong way for their
+/// offset, and the cache only has where they ended up.
+const CACHE_VERSION: u32 = 3;
 
 #[derive(Serialize, Deserialize)]
 struct Cached {
@@ -1446,7 +1449,7 @@ mod tests {
     /// The server's lines carry an `.lrc` file's word stamps in their text.
     /// They time the words there as they do from LRCLIB, and each copy of a
     /// repeated line has words of its own. The set's offset moves the words
-    /// as far as it moves their line.
+    /// with their line.
     #[test]
     fn the_servers_word_stamps_time_their_words_too() {
         let set = |offset| {
@@ -1494,6 +1497,25 @@ mod tests {
         }
     }
 
+    /// "Positive means lyrics appear sooner, negative means later", says
+    /// OpenSubsonic, and so does the tag of an `.lrc` file that the number
+    /// comes from. A line cannot start before the song does.
+    #[test]
+    fn a_positive_offset_makes_the_servers_lines_sooner() {
+        let lines = [(Some(400.0), "One"), (Some(10_000.0), "<00:10.00>Two")];
+        for (offset, starts) in [
+            (0.0, [400, 10_000]),
+            (1_000.0, [0, 9_000]),
+            (-1_000.0, [1_400, 11_000]),
+        ] {
+            let lyrics = from_server(true, offset, &lines);
+            let at: Vec<_> = lyrics.lines.iter().map(|line| line.at_ms).collect();
+            assert_eq!(at, starts.map(Some), "offset {offset}");
+            let word = lyrics.lines[1].words[0].at_ms;
+            assert_eq!(word, starts[1], "offset {offset}");
+        }
+    }
+
     /// The server's lyrics with the words timed beside the lines, as
     /// `songLyrics` version 2 sends them.
     fn cued(lines: serde_json::Value, cues: serde_json::Value, offset: f64) -> Vec<Line> {
@@ -1508,7 +1530,7 @@ mod tests {
 
     /// A server that keeps the stamps out of the text says beside it when
     /// each word is sung. A line without that is timed as a whole, one that
-    /// repeats has words of its own, and the offset moves them all.
+    /// repeats has words of its own, and the offset makes them all sooner.
     #[test]
     fn the_servers_cues_time_the_words() {
         let cue = |start: u32, at: usize| serde_json::json!({"start": start, "byteStart": at});
@@ -1544,10 +1566,9 @@ mod tests {
             assert_eq!(words, expected, "{}", line.text);
         }
         for (moved, line) in cued(lines, cues, 200.0).iter().zip(&sung) {
-            let by = moved.at_ms.unwrap() - line.at_ms.unwrap();
-            assert_eq!(by, 200);
+            assert_eq!(moved.at_ms.unwrap(), line.at_ms.unwrap() - 200);
             for (moved, word) in moved.words.iter().zip(&line.words) {
-                assert_eq!((moved.at_ms - word.at_ms, moved.start), (by, word.start));
+                assert_eq!((moved.at_ms, moved.start), (word.at_ms - 200, word.start));
             }
         }
     }
@@ -1620,6 +1641,12 @@ mod tests {
         assert_eq!(kept.lines[0].at_ms, Some(10_000));
         assert_eq!(kept.lines[0].text, "one two");
         assert_eq!(kept.lines[1].text, "I <3 you");
+
+        // Version 2 knew the words but not which way an offset goes.
+        let old = r#"{"version":2,"found":{"lines":[{"at_ms":12000,"text":"Late"}],
+            "synced":true,"instrumental":false}}"#;
+        std::fs::write(&path, old).unwrap();
+        assert_eq!(cached(&path), None);
 
         // This version's own answer comes back as it was, words and all.
         let words = Some(Lyrics {
